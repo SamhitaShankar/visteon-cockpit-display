@@ -1,0 +1,49 @@
+# Visteon Cockpit Integration Status (Day 6B.2)
+
+## Architecture & Data Ownership
+
+| Domain | Owner | Transport | Notes |
+| --- | --- | --- | --- |
+| Speed, acceleration, GPS, speed limit, navigation, route polyline6, media, phone notifications, calls | Android (`maplibre-navigation-android`) | Bluetooth Classic RFCOMM / BLE -> Raspberry Pi -> WebSocket `/ws/cockpit` | Browser never connects directly to Android |
+| Trip distance, ADS1115 Fuel & Battery %, Engine temp, WarningEngine, BT connection state | Raspberry Pi Python Backend | FastAPI `/ws/cockpit` & `/api/*` | Pi normalizes hardware & generates warnings |
+| Local clock, theme/UI prefs, local notification dismissal/read state, map camera, pending command UI | Browser (React + Zustand) | Local state + `localStorage` (`visteon-cockpit-prefs`) | Live telemetry & private previews are not persisted |
+
+## Dynamic Status Mappings
+
+- **Bluetooth (`deriveBluetoothStatus`)**: Distinguishes Browser-to-Pi WebSocket from Pi-to-Android Bluetooth (`rfcomm`, `ble`, `demo`, `disconnected`, `bt_unavailable`, `pi_unavailable`). Never claims Android is connected if the WebSocket is disconnected.
+- **GPS (`deriveGpsStatus`)**: Derives `GPS Active`, `GPS Stale` (>15s), `GPS Unavailable`, `GPS Permission Denied`, `GPS Unknown`, `GPS Simulated`, and `GPS Offline`.
+- **Sensors (`deriveSensorStatus`)**: Independent availability, validity, freshness, and severity thresholds for Fuel (`%`), Battery (`%`), and Engine Temp (`°C`).
+
+## Popup Priority & Lifecycle
+
+1. Critical vehicle warnings (persistent while active; cannot be silently disabled).
+2. High-severity driving warnings (overspeed, harsh braking/acceleration).
+3. Active incoming calls (informational only; no `CALL_ANSWER`/`CALL_DECLINE`/`CALL_END`).
+4. Other active vehicle/system warnings.
+5. Ordinary phone messages (bounded by `popupDurationSec` and `expires_ms`, masked when `private` or privacy mode enabled).
+
+## Backend Prototype Warning Thresholds (`backend/app/warnings.py`)
+
+- Overspeed: `speed_kmh > speed_limit_kmh + 5.0` (hysteresis clears at `+2.0 km/h`).
+- Harsh braking: `accel_mps2 <= -4.0` (15s cooldown); Harsh acceleration: `accel_mps2 >= 3.5` (15s cooldown).
+- Fuel / Battery: Low `<= 20%`, Critical `<= 10%` (hysteresis `+3%`).
+- Engine temp: High `>= 105°C`, Overheating `>= 115°C` (hysteresis `-4°C`).
+
+## Trip Distance Ownership (`backend/app/trip.py`)
+
+- **Owner:** Raspberry Pi Python backend (`TripAccumulator` integrated into `CockpitStateManager`).
+- **Source Fields:** Validated `VehicleState` (`lat`, `lon`, `gps_valid`, `gps_ts_ms`, `moving`, `speed_kmh`, `simulated`) and `ConnectionState.android_connected`.
+- **Calculation:** Haversine distance accumulated across sequential valid GPS fixes; completely independent of active navigation start, stop, or rerouting.
+- **Validity & Filtering Rules:**
+  - Rejects invalid, duplicate, or out-of-order timestamps (`dt_ms <= 0`).
+  - Clears anchor across stale data gaps (`> 15s`) or Android disconnections.
+  - Rejects stationary GPS drift (`!moving` and `speed_kmh < 1.5 km/h`, or step `< 2.0 m`).
+  - Rejects unrealistic GPS jumps (`step > 500 m` or implied speed `> 85 m/s`).
+  - Resets session trip distance when transitioning between real GPS (`simulated=false`) and Android route simulation (`simulated=true`).
+
+## Known Limitations & Remaining Physical Integration
+
+- Physical Raspberry Pi BlueZ RFCOMM/BLE receiver (`AndroidTransportAdapter` implementation) is scheduled for Day 7A.
+- Engine temperature sensor hardware is currently unconfigured (`available: false`, `source: "unconfigured"`).
+- ADS1115 fuel/battery readings are uncalibrated prototype potentiometer percentages.
+- VersaTiles dark basemap (`https://tiles.versatiles.org/assets/styles/eclipse/style.json`) requires internet access; offline/WebGL-unavailable environments fall back to SVG route rendering.

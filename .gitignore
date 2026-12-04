@@ -1,0 +1,31 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+*.local
+
+# Python & Test Caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment Files
+.env
+.env.*
+!.env.example
+
+# Logs & Playwright Artifacts
+logs/
+*.log
+playwright-report/
+test-results/
+
+# OS & Editor
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Temporary diagnostics
+map-test.html

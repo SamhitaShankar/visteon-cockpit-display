@@ -1,0 +1,187 @@
+{
+  "v": 1,
+  "type": "snapshot",
+  "session_id": "sess-001",
+  "rev": 1,
+  "ts_ms": 1733236000000,
+  "payload": {
+    "connection": {
+      "pi_connected": true,
+      "android_connected": true,
+      "transport": "rfcomm",
+      "device_name": "Pixel 8 Pro",
+      "protocol_compatible": true,
+      "last_comm_ms": 1733236000000,
+      "android_available": true,
+      "sensors_available": true,
+      "source_mode": "live"
+    },
+    "vehicle": {
+      "speed_kmh": 64.5,
+      "accel_mps2": 0.4,
+      "speed_limit_kmh": 70,
+      "speed_limit_valid": true,
+      "speed_limit_source": "maplibre",
+      "trip_distance_m": 24800,
+      "lat": 52.517,
+      "lon": 13.388,
+      "heading_deg": 90.0,
+      "gps_accuracy_m": 4.2,
+      "gps_valid": true,
+      "gps_ts_ms": 1733235999800,
+      "moving": true,
+      "android_tracking": true,
+      "simulated": false
+    },
+    "sensors": {
+      "fuel": {
+        "value": 78.0,
+        "unit": "%",
+        "available": true,
+        "valid": true,
+        "source": "ads1115_a0",
+        "sample_ts_ms": 1733235999900,
+        "fresh": true
+      },
+      "battery": {
+        "value": 82.0,
+        "unit": "%",
+        "available": true,
+        "valid": true,
+        "source": "ads1115_a1",
+        "sample_ts_ms": 1733235999900,
+        "fresh": true
+      },
+      "engine_temp": {
+        "value": null,
+        "unit": "°C",
+        "available": false,
+        "valid": false,
+        "source": "unconfigured",
+        "sample_ts_ms": null,
+        "fresh": false
+      }
+    },
+    "navigation": {
+      "active": true,
+      "session_id": "nav-1",
+      "route_id": "route-1",
+      "route_rev": 1,
+      "destination": "Alexanderplatz",
+      "current_road": "Unter den Linden",
+      "next_road": "Friedrichstraße",
+      "maneuver_type": "turn",
+      "maneuver_modifier": "left",
+      "instruction": "Turn left onto Friedrichstraße",
+      "lanes": [
+        { "directions": ["left"], "active": true },
+        { "directions": ["straight"], "active": false },
+        { "directions": ["straight"], "active": false }
+      ],
+      "roundabout_exit": null,
+      "step_distance_m": 150,
+      "remaining_distance_m": 1100,
+      "remaining_time_s": 240,
+      "eta_ms": 1733236240000,
+      "route_distance_traveled_m": 1400,
+      "progress_pct": 56.0,
+      "rerouting": false,
+      "arrived": false,
+      "muted": false
+    },
+    "route": {
+      "session_id": "nav-1",
+      "route_id": "route-1",
+      "rev": 1,
+      "available": true,
+      "transfer_status": "complete",
+      "origin": "Brandenburg Gate",
+      "destination": "Alexanderplatz",
+      "distance_m": 2500,
+      "duration_s": 360,
+      "geojson": {
+        "type": "LineString",
+        "coordinates": [
+          [13.3777, 52.5163],
+          [13.3889, 52.5170],
+          [13.4132, 52.5219]
+        ]
+      }
+    },
+    "media": {
+      "source_app": "Spotify",
+      "permission_granted": true,
+      "title": "Nightline Autobahn",
+      "artist": "Klangwerk Süd",
+      "album": "Autobahn Sessions",
+      "playback_state": "playing",
+      "position_ms": 62000,
+      "duration_ms": 215000,
+      "playback_speed": 1.0,
+      "pos_monotonic_ms": 912345,
+      "receipt_ts_ms": 1733235999950,
+      "supported_actions": ["play", "pause", "next", "prev", "seek"],
+      "volume_pct": 68,
+      "max_volume_steps": 15,
+      "artwork_id": "art-001",
+      "artwork_url": "/api/artwork/art-001"
+    },
+    "notifications": {
+      "incoming_call": null,
+      "active": [
+        {
+          "id": "notif-1",
+          "lifecycle": "posted",
+          "category": "message",
+          "source": "Messages",
+          "priority": "normal",
+          "sender": "Alex",
+          "title": "Alex",
+          "preview": "See you at 15:00",
+          "private": false,
+          "ts_ms": 1733235900000,
+          "expires_ms": 1733236200000,
+          "dismissed_locally": false
+        }
+      ],
+      "history": [],
+      "warnings": []
+    },
+    "capabilities": {
+      "protocol_version": 1,
+      "supported_commands": [
+        "MUTE_NAV",
+        "UNMUTE_NAV",
+        "STOP_NAV",
+        "MEDIA_PLAY",
+        "MEDIA_PAUSE",
+        "MEDIA_NEXT",
+        "MEDIA_PREV",
+        "MEDIA_SEEK",
+        "MEDIA_VOLUME_UP",
+        "MEDIA_VOLUME_DOWN",
+        "MEDIA_SET_VOLUME",
+        "GET_SYNC",
+        "GET_CAPABILITIES",
+        "GET_NAV",
+        "GET_ROUTE",
+        "GET_VEHICLE",
+        "MEDIA_GET_STATE"
+      ],
+      "android_permissions": {
+        "location": true,
+        "notifications": true,
+        "gps_available": true
+      },
+      "sensors": {
+        "fuel": true,
+        "battery": true,
+        "engine_temp": false
+      },
+      "preconditions": {
+        "MEDIA_SEEK": "requires active media duration_ms > 0",
+        "STOP_NAV": "requires active navigation"
+      }
+    }
+  }
+}

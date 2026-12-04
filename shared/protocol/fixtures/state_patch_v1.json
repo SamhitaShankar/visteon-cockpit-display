@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "type": "state_patch",
+  "session_id": "sess-001",
+  "rev": 2,
+  "ts_ms": 1733236001000,
+  "payload": {
+    "vehicle": {
+      "speed_kmh": 68.0,
+      "accel_mps2": 0.7,
+      "speed_limit_kmh": 70,
+      "speed_limit_valid": true,
+      "speed_limit_source": "maplibre",
+      "trip_distance_m": 24818,
+      "lat": 52.5171,
+      "lon": 13.3885,
+      "heading_deg": 90.0,
+      "gps_accuracy_m": 4.0,
+      "gps_valid": true,
+      "gps_ts_ms": 1733236000900,
+      "moving": true,
+      "android_tracking": true,
+      "simulated": false
+    }
+  }
+}

@@ -1,0 +1,198 @@
+@import "@fontsource-variable/inter";
+@import "maplibre-gl/dist/maplibre-gl.css";
+@import "tailwindcss";
+
+@source "./**/*.{ts,tsx}";
+
+@theme inline {
+  --color-background: hsl(var(--background));
+  --color-foreground: hsl(var(--foreground));
+  --color-card: hsl(var(--card));
+  --color-card-foreground: hsl(var(--card-foreground));
+  --color-primary: hsl(var(--primary));
+  --color-primary-foreground: hsl(var(--primary-foreground));
+  --color-muted: hsl(var(--muted));
+  --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-accent: hsl(var(--accent));
+  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-border: hsl(var(--border));
+  --color-ring: hsl(var(--ring));
+  --color-destructive: hsl(var(--destructive));
+  --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+}
+
+:root,
+html.dark {
+  --background: 222 68% 4%;
+  --foreground: 210 40% 96%;
+  --card: 218 58% 7%;
+  --card-foreground: 210 40% 96%;
+  --primary: 192 100% 50%;
+  --primary-foreground: 222 70% 5%;
+  --muted: 218 40% 13%;
+  --muted-foreground: 214 24% 66%;
+  --accent: 194 82% 18%;
+  --accent-foreground: 210 40% 96%;
+  --destructive: 0 84% 60%;
+  --destructive-foreground: 0 0% 98%;
+  --border: 204 65% 24%;
+  --ring: 192 100% 50%;
+  --radius: 0.75rem;
+  --panel-top: 217 58% 10%;
+  --panel-bottom: 222 68% 5%;
+  --panel-edge: 192 100% 55% / 0.28;
+  --panel-highlight: 192 100% 70% / 0.14;
+  --gauge-face-inner: #07101f;
+  --gauge-face-outer: #0b1c34;
+  --gauge-track: #183a5e;
+  --gauge-ring: #12304f;
+  --gauge-text: #ffffff;
+  --gauge-subtext: #94a3b8;
+  --gauge-tick-major: #cbd5e1;
+  --gauge-tick-minor: #64748b;
+  --maneuver-glass-bg: rgba(5, 16, 36, 0.82);
+}
+
+html.light {
+  --background: 214 32% 94%;
+  --foreground: 222 47% 12%;
+  --card: 210 40% 99%;
+  --card-foreground: 222 47% 12%;
+  --primary: 199 94% 38%;
+  --primary-foreground: 0 0% 100%;
+  --muted: 214 26% 87%;
+  --muted-foreground: 215 20% 42%;
+  --accent: 199 80% 90%;
+  --accent-foreground: 222 47% 12%;
+  --destructive: 0 78% 50%;
+  --destructive-foreground: 0 0% 98%;
+  --border: 210 28% 76%;
+  --ring: 199 94% 38%;
+  --radius: 0.75rem;
+  --panel-top: 210 40% 99%;
+  --panel-bottom: 214 30% 95%;
+  --panel-edge: 199 94% 38% / 0.28;
+  --panel-highlight: 255 100% 100% / 0.7;
+  --gauge-face-inner: #f8fafc;
+  --gauge-face-outer: #e2e8f0;
+  --gauge-track: #cbd5e1;
+  --gauge-ring: #cbd5e1;
+  --gauge-text: #0f172a;
+  --gauge-subtext: #475569;
+  --gauge-tick-major: #334155;
+  --gauge-tick-minor: #94a3b8;
+  --maneuver-glass-bg: rgba(248, 250, 252, 0.86);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    font-family: "Inter Variable", "Inter", sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    user-select: none;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.cockpit-shell {
+  height: 100vh;
+  height: 100dvh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+.cockpit-panel {
+  background: linear-gradient(
+    180deg,
+    hsl(var(--panel-top)) 0%,
+    hsl(var(--panel-bottom)) 100%
+  );
+  border: 1px solid hsl(var(--panel-edge));
+  box-shadow:
+    inset 0 1px 0 0 hsl(var(--panel-highlight)),
+    0 4px 18px hsl(220 80% 2% / 0.35);
+}
+
+.cockpit-brand-glow {
+  text-shadow: 0 0 14px hsl(192 100% 50% / 0.55);
+}
+
+html.light .cockpit-brand-glow {
+  text-shadow: none;
+}
+
+/* Contained scrollbar for secondary views */
+.cockpit-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.cockpit-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.cockpit-scroll::-webkit-scrollbar-thumb {
+  background: hsl(var(--muted-foreground) / 0.28);
+  border-radius: 3px;
+}
+
+.maplibregl-ctrl-attrib {
+  display: none !important;
+}
+
+.cockpit-maneuver-glass {
+  background: var(--maneuver-glass-bg);
+  border: 1px solid hsl(var(--primary) / 0.5);
+  box-shadow:
+    inset 0 1px 0 hsl(192 100% 70% / 0.16),
+    0 6px 20px rgba(2, 8, 20, 0.45);
+}
+
+/* Neon automotive range slider styling */
+input[type="range"].cockpit-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  background: hsl(var(--muted));
+  outline: none;
+}
+
+input[type="range"].cockpit-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: hsl(var(--primary));
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 8px hsl(192 100% 50% / 0.65);
+  cursor: pointer;
+}
+
+input[type="range"].cockpit-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: hsl(var(--primary));
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 8px hsl(192 100% 50% / 0.65);
+  cursor: pointer;
+}
+
+input[type="range"].cockpit-slider:disabled::-webkit-slider-thumb {
+  opacity: 0.4;
+  box-shadow: none;
+  cursor: not-allowed;
+}
