@@ -53,6 +53,12 @@ def extract_token(headers: dict[str, str]) -> str | None:
     x_token = lowered.get("x-visteon-token", "").strip()
     if x_token:
         return x_token
+    cookie_header = lowered.get("cookie", "")
+    if cookie_header:
+        for part in cookie_header.split(";"):
+            name, _, val = part.strip().partition("=")
+            if name.strip() == "visteon_session" and val.strip():
+                return val.strip()
     return None
 
 
@@ -70,12 +76,45 @@ def is_read_authorized(headers: dict[str, str], access_token: str | None = None)
     return secrets.compare_digest(provided, expected)
 
 
+def _is_trusted_host(client_host: str | None, trusted_hosts_env: str | None = None) -> bool:
+    if not client_host:
+        return False
+    raw = (
+        trusted_hosts_env
+        if trusted_hosts_env is not None
+        else os.getenv("VISTEON_TRUSTED_CONTROL_HOSTS", "")
+    ).strip()
+    if not raw:
+        return False
+    entries = [item.strip() for item in raw.split(",") if item.strip()]
+    if client_host in entries:
+        return True
+    try:
+        client_ip = ipaddress.ip_address(client_host)
+    except ValueError:
+        return False
+    for entry in entries:
+        try:
+            if "/" in entry:
+                if client_ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif client_ip == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def is_control_authorized(
     client_host: str | None,
     headers: dict[str, str],
     access_token: str | None = None,
     allow_lan_control: bool | None = None,
+    trusted_hosts: str | None = None,
 ) -> bool:
+    if is_localhost_client(client_host):
+        return True
+
     expected = (
         access_token
         if access_token is not None
@@ -85,7 +124,7 @@ def is_control_authorized(
         provided = extract_token(headers)
         return bool(provided and secrets.compare_digest(provided, expected))
 
-    if is_localhost_client(client_host):
+    if _is_trusted_host(client_host, trusted_hosts):
         return True
 
     if allow_lan_control is None:

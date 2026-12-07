@@ -31,7 +31,7 @@ function ManeuverIcon({
   const t = (type ?? "").toLowerCase();
   const m = (modifier ?? "").toLowerCase();
 
-  if (t.includes("roundabout") || roundaboutExit !== null) {
+  if (t.includes("roundabout") || t.includes("rotary") || roundaboutExit !== null) {
     return (
       <div className="relative grid h-8 w-8 shrink-0 place-items-center text-primary sm:h-9 sm:w-9">
         <IconArrowRotaryFirstLeft size={28} stroke={1.9} />
@@ -50,9 +50,13 @@ function ManeuverIcon({
     return <IconArrowMerge size={26} stroke={1.9} className="shrink-0 text-primary" />;
   }
   if (t.includes("fork") || t.includes("ramp")) {
-    return <IconArrowRampRight size={26} stroke={1.9} className="shrink-0 text-primary" />;
+    return m.includes("left") ? (
+      <IconCornerUpLeft size={26} stroke={1.9} className="shrink-0 text-primary" />
+    ) : (
+      <IconArrowRampRight size={26} stroke={1.9} className="shrink-0 text-primary" />
+    );
   }
-  if (m.includes("uturn")) {
+  if (m.includes("uturn") || m.includes("u-turn") || t.includes("uturn")) {
     return <IconArrowBackUp size={26} stroke={1.9} className="shrink-0 text-primary" />;
   }
   if (m.includes("left")) {
@@ -218,7 +222,7 @@ export function ManeuverOverlay({
   return (
     <div
       data-testid="maneuver-overlay"
-      className="cockpit-maneuver-glass pointer-events-auto max-w-[260px] rounded-2xl p-2.5 sm:max-w-[300px] sm:p-3"
+      className="cockpit-maneuver-glass pointer-events-auto max-w-[320px] rounded-2xl p-2.5 sm:max-w-[360px] sm:p-3"
     >
       <div className="flex items-center gap-2.5 sm:gap-3">
         <ManeuverIcon

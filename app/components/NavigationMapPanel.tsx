@@ -663,9 +663,10 @@ export function NavigationMapPanel() {
       lastCamBearingRef.current = desiredBearing;
       map.jumpTo({
         center: validCoords,
-        zoom: 15,
-        pitch: 36,
+        zoom: navActive ? 16.2 : 15.2,
+        pitch: navActive ? 48 : 38,
         bearing: desiredBearing,
+        padding: { top: 110, bottom: 28, left: 0, right: 0 },
       });
     } else if (prefs.followVehicle) {
       const movedEnough =
@@ -681,6 +682,8 @@ export function NavigationMapPanel() {
         map.easeTo({
           center: validCoords,
           bearing: desiredBearing,
+          pitch: navActive ? 48 : 38,
+          padding: { top: 110, bottom: 28, left: 0, right: 0 },
           duration: 280,
           easing: (t) => t,
         });
@@ -712,7 +715,9 @@ export function NavigationMapPanel() {
     if (validCoords) {
       map.easeTo({
         center: validCoords,
-        zoom: 15,
+        zoom: navActive ? 16.2 : 15.2,
+        pitch: navActive ? 48 : 38,
+        padding: { top: 110, bottom: 28, left: 0, right: 0 },
         bearing:
           prefs.mapOrientation === "heading" && vehicle?.heading_deg != null
             ? vehicle.heading_deg
@@ -983,18 +988,34 @@ export function NavigationMapPanel() {
             >
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <IconArrowUp size={15} className="shrink-0 text-primary" />
-                <span className="truncate font-medium">
+                <span
+                  className="truncate font-medium"
+                  title={
+                    navActive
+                      ? (navigation?.current_road ??
+                        navigation?.destination ??
+                        route?.destination ??
+                        "Active route")
+                      : (hasAndroid && navigation?.current_road
+                        ? `${navigation.current_road} · No active navigation`
+                        : "No active navigation")
+                  }
+                >
                   {navActive
                     ? (navigation?.current_road ??
                       navigation?.destination ??
+                      route?.destination ??
                       "Active route")
                     : (hasAndroid && navigation?.current_road
                       ? `${navigation.current_road} · No active navigation`
                       : "No active navigation")}
                 </span>
-                {navActive && navigation?.destination && (
-                  <span className="hidden truncate text-muted-foreground md:inline">
-                    → {navigation.destination}
+                {navActive && (navigation?.destination ?? route?.destination) && (
+                  <span
+                    className="hidden max-w-[180px] truncate text-muted-foreground sm:inline"
+                    title={navigation?.destination ?? route?.destination ?? undefined}
+                  >
+                    → {navigation?.destination ?? route?.destination}
                   </span>
                 )}
                 {statusNote && (

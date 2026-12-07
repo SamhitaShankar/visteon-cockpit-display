@@ -214,20 +214,20 @@ export function SpeedometerPanel() {
             {/* Digital speed readout */}
             <text
               x={CX}
-              y="165"
+              y="148"
               textAnchor="middle"
               fill="var(--gauge-subtext)"
-              fontSize="11"
-              letterSpacing="2.5"
+              fontSize="10.5"
+              letterSpacing="2.2"
             >
               CURRENT SPEED
             </text>
             <text
               x={CX}
-              y="232"
+              y="228"
               textAnchor="middle"
               fill="var(--gauge-text)"
-              fontSize="94"
+              fontSize="88"
               fontWeight="700"
               data-testid="digital-speed"
             >
@@ -235,36 +235,58 @@ export function SpeedometerPanel() {
             </text>
             <text
               x={CX}
-              y="265"
+              y="262"
               textAnchor="middle"
               fill="var(--gauge-subtext)"
-              fontSize="19"
+              fontSize="18"
               fontWeight="500"
             >
               km/h
             </text>
 
             {/* Dynamic Speed Limit Sign integrated into lower opening */}
-            <g data-testid="speed-limit-sign">
+            <g
+              data-testid="speed-limit-sign"
+              data-speed-limit-mode={vehicle?.simulated ? "simulated" : "real"}
+            >
               <circle
                 cx={CX}
-                cy="326"
-                r="26"
+                cy="322"
+                r="25"
                 fill={speedLimit !== null ? "#ffffff" : "var(--gauge-face-inner)"}
-                stroke={speedLimit !== null ? "#dc2626" : "#475569"}
+                stroke={
+                  speedLimit !== null
+                    ? vehicle?.simulated
+                      ? "#a855f7"
+                      : "#dc2626"
+                    : "#475569"
+                }
                 strokeWidth="5"
               />
               <text
                 x={CX}
-                y="327"
+                y="323"
                 textAnchor="middle"
                 dominantBaseline="middle"
-                fontSize="23"
+                fontSize="22"
                 fontWeight="700"
                 fill={speedLimit !== null ? "#111827" : "#94a3b8"}
               >
                 {speedLimit ?? "—"}
               </text>
+              {vehicle?.simulated && speedLimit !== null && (
+                <text
+                  x={CX}
+                  y="358"
+                  textAnchor="middle"
+                  fontSize="9"
+                  fontWeight="600"
+                  letterSpacing="1.2"
+                  fill="#c084fc"
+                >
+                  SIM LIMIT
+                </text>
+              )}
             </g>
           </svg>
         </div>

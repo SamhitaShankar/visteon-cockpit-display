@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from .android_protocol_mapper import map_android_envelope_to_patch
+from .artwork_transfer import ArtworkTransferReceiver
 from .ble_protocol import (
     CHAR_COMMAND_NOTIFY_UUID,
     CHAR_COMMAND_RESULT_WRITE_UUID,
@@ -24,7 +25,8 @@ from .ble_protocol import (
     encode_pi_device_info,
     fragment_message,
 )
-from .models import CockpitStatePatch, CommandResultPayload
+from .models import CockpitStatePatch, CommandResultPayload, RouteState
+from .route_transfer import RouteTransferReceiver
 from .state_manager import CockpitStateManager
 
 logger = logging.getLogger("visteon.ble")
@@ -95,10 +97,13 @@ class BleSessionController:
         self.active_device_path: str | None = None
         self.active_device_address: str | None = None
         self.negotiated_mtu: int | None = None
+        self.advertised_target_mtu: int | None = None
         self.session_authorized: bool = False
 
         self._telemetry_reassembler = BlePacketReassembler()
         self._cmd_res_reassembler = BlePacketReassembler()
+        self._route_receiver = RouteTransferReceiver()
+        self._artwork_receiver = ArtworkTransferReceiver(state_manager.artwork_cache)
         self._next_msg_id: int = 1
         self._pending_cmds: dict[int, _PendingBleCommand] = {}
         self._send_lock = asyncio.Lock()
@@ -185,12 +190,46 @@ class BleSessionController:
         except (UnicodeDecodeError, ValueError) as exc:
             return (False, f"Invalid telemetry JSON: {exc}")
 
-        if env.get("t") == "dev_info":
-            max_mtu = env["p"].get("max_mtu")
-            if isinstance(max_mtu, int) and max_mtu >= 23:
-                self.negotiated_mtu = max_mtu
+        msg_type = env.get("t")
+        payload = env.get("p") if isinstance(env.get("p"), dict) else {}
 
-        patch = map_android_envelope_to_patch(env, self.state_manager.snapshot)
+        if msg_type == "dev_info":
+            max_mtu = payload.get("max_mtu")
+            if isinstance(max_mtu, int) and max_mtu >= 23:
+                self.advertised_target_mtu = max_mtu
+
+        patch: CockpitStatePatch | None = None
+        if msg_type == "route_meta":
+            next_route = self._route_receiver.handle_meta(payload, self.state_manager.snapshot.route)
+            if next_route is not None:
+                patch = CockpitStatePatch(route=next_route)
+        elif msg_type == "route_chunk":
+            self._route_receiver.handle_chunk(payload)
+        elif msg_type == "route_end":
+            next_route = self._route_receiver.handle_end(payload, self.state_manager.snapshot.route)
+            if next_route is not None:
+                patch = CockpitStatePatch(route=next_route)
+        elif msg_type == "route_clear":
+            patch = CockpitStatePatch(route=self._route_receiver.handle_clear(payload))
+        elif msg_type == "artwork_meta":
+            self._artwork_receiver.handle_meta(payload)
+        elif msg_type == "artwork_chunk":
+            self._artwork_receiver.handle_chunk(payload)
+        elif msg_type == "artwork_end":
+            art_id = self._artwork_receiver.handle_end(payload)
+            if art_id is not None and self.state_manager.snapshot.media.artwork_id == art_id:
+                updated_media = self.state_manager.snapshot.media.model_copy(
+                    update={"artwork_url": f"/api/artwork/{art_id}"}
+                )
+                patch = CockpitStatePatch(media=updated_media)
+        else:
+            patch = map_android_envelope_to_patch(
+                env,
+                self.state_manager.snapshot,
+                artwork_cache=self.state_manager.artwork_cache,
+                transport_hint="ble",
+            )
+
         if patch is not None:
             # Ensure BLE transport is marked active in live mode
             if patch.connection is not None:
@@ -302,10 +341,13 @@ class BleSessionController:
         self.active_device_path = None
         self.active_device_address = None
         self.negotiated_mtu = None
+        self.advertised_target_mtu = None
         self.session_authorized = False
         self.notify_subscribed = False
         self._telemetry_reassembler.reset()
         self._cmd_res_reassembler.reset()
+        self._route_receiver.reset()
+        self._artwork_receiver.reset()
 
         for msg_id, pending in list(self._pending_cmds.items()):
             if not pending.future.done():
@@ -352,7 +394,38 @@ class BleSessionController:
                 "eta_ms": None,
             }
         )
-        patch = CockpitStatePatch(connection=conn, vehicle=veh, navigation=nav)
+        route = RouteState(available=False, transfer_status="idle")
+        media = snap.media.model_copy(
+            update={
+                "source_app": None,
+                "title": None,
+                "artist": None,
+                "album": None,
+                "playback_state": "idle",
+                "position_ms": None,
+                "duration_ms": None,
+                "playback_speed": None,
+                "pos_monotonic_ms": None,
+                "receipt_ts_ms": None,
+                "supported_actions": [],
+                "artwork_id": None,
+                "artwork_url": None,
+            }
+        )
+        notifs = snap.notifications.model_copy(
+            update={
+                "incoming_call": None,
+                "active": [],
+            }
+        )
+        patch = CockpitStatePatch(
+            connection=conn,
+            vehicle=veh,
+            navigation=nav,
+            route=route,
+            media=media,
+            notifications=notifs,
+        )
         if self._on_patch is not None:
             await self._on_patch(patch)
 
@@ -463,6 +536,7 @@ class BluezBleTransport:
             def __init__(self) -> None:
                 super().__init__("org.bluez.GattCharacteristic1")
                 self._value: bytes = b""
+                self._notifying: bool = False
 
             @dbus_property(access=PropertyAccess.READ)
             def UUID(self) -> "s":  # type: ignore[name-defined]
@@ -477,16 +551,26 @@ class BluezBleTransport:
                 return ["notify"]
 
             @dbus_property(access=PropertyAccess.READ)
+            def Notifying(self) -> "b":  # type: ignore[name-defined]
+                return self._notifying
+
+            @dbus_property(access=PropertyAccess.READ)
             def Value(self) -> "ay":  # type: ignore[name-defined]
                 return self._value
 
             @method()
             def StartNotify(self):
+                self._notifying = True
                 session.set_notify_subscribed(True)
+                self.emit_properties_changed({"Notifying": True})
 
             @method()
             def StopNotify(self):
+                self._notifying = False
                 session.set_notify_subscribed(False)
+                self.emit_properties_changed({"Notifying": False})
+                if session.session_authorized:
+                    asyncio.create_task(session.handle_disconnect())
 
             def send_notify(self, payload: bytes) -> None:
                 self._value = payload
@@ -633,11 +717,39 @@ class BluezBleTransport:
         self._bus.export(adv_path, adv)
 
         # Verify GattManager1 & LEAdvertisingManager1 on adapter and register with bounded retries
-        intro = await self._bus.introspect("org.bluez", self._adapter_path)
-        proxy = self._bus.get_object("org.bluez", self._adapter_path, intro)
-        gatt_mgr = proxy.get_interface("org.bluez.GattManager1")
-        adv_mgr = proxy.get_interface("org.bluez.LEAdvertisingManager1")
-        session.adapter_available = True
+        try:
+            intro = await self._bus.introspect("org.bluez", self._adapter_path)
+            proxy = self._bus.get_proxy_object("org.bluez", self._adapter_path, intro)
+            gatt_mgr = proxy.get_interface("org.bluez.GattManager1")
+            adv_mgr = proxy.get_interface("org.bluez.LEAdvertisingManager1")
+            session.adapter_available = True
+        except Exception as exc:
+            logger.warning("BlueZ adapter %s unavailable: %s", self.config.adapter, exc)
+            await self.stop()
+            return False
+
+        # Watch BlueZ Device1.Connected property changes for immediate disconnect detection
+        def _on_dbus_message(msg: Any) -> bool:
+            try:
+                if (
+                    getattr(msg, "member", None) == "PropertiesChanged"
+                    and getattr(msg, "interface", None) == "org.freedesktop.DBus.Properties"
+                    and getattr(msg, "path", None) == session.active_device_path
+                    and getattr(msg, "body", None)
+                    and len(msg.body) >= 2
+                    and msg.body[0] == "org.bluez.Device1"
+                ):
+                    changed = msg.body[1]
+                    if isinstance(changed, dict) and "Connected" in changed:
+                        val = changed["Connected"]
+                        connected = getattr(val, "value", val)
+                        if connected is False and session.session_authorized:
+                            asyncio.create_task(session.handle_disconnect())
+            except Exception:
+                pass
+            return False
+
+        self._bus.add_message_handler(_on_dbus_message)
 
         for attempt in range(1, self.config.register_retries + 1):
             try:
@@ -668,7 +780,7 @@ class BluezBleTransport:
         if self._bus is not None:
             try:
                 intro = await self._bus.introspect("org.bluez", self._adapter_path)
-                proxy = self._bus.get_object("org.bluez", self._adapter_path, intro)
+                proxy = self._bus.get_proxy_object("org.bluez", self._adapter_path, intro)
                 if self.session.advertising_registered:
                     adv_mgr = proxy.get_interface("org.bluez.LEAdvertisingManager1")
                     await adv_mgr.call_unregister_advertisement(self.ADV_PATH)

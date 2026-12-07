@@ -43,8 +43,8 @@
 
 ## Known Limitations & Remaining Physical Integration
 
-- **Day 7A.2 (Implemented):** Raspberry Pi BlueZ D-Bus BLE GATT server (`backend/app/ble_gatt_server.py`, `backend/app/ble_protocol.py`, `backend/app/android_protocol_mapper.py`) now handles Android `dev_info`, `veh_state`, `nav_state`, and `cmd`/`cmd_res` over BLE GATT (`7a540001-...`). See `docs/RASPBERRY_PI_BLE_SETUP.md`.
-- Physical Raspberry Pi BlueZ RFCOMM fallback, route polyline chunking, and full media/notification integration are scheduled for Day 7A.3.
+- **Day 7A.2 & 7A.3 (Implemented):** Raspberry Pi BlueZ D-Bus BLE GATT server (`backend/app/ble_gatt_server.py`, `backend/app/ble_protocol.py`, `backend/app/android_protocol_mapper.py`, `backend/app/route_transfer.py`, `backend/app/artwork_transfer.py`) now handles Android `dev_info`, `veh_state`, `nav_state`, chunked `route_*` polyline6 geometry, `media_state` + `artwork_*`, `notif_event`/`notif_state`, `cmd`/`cmd_res` forwarding (navigation & media), disconnect/CCCD lifecycle cleanup, and trusted LAN display session authorization (`POST /api/auth/session` `HttpOnly` cookie or `VISTEON_TRUSTED_CONTROL_HOSTS`). See `docs/RASPBERRY_PI_BLE_SETUP.md`.
+- Bluetooth Classic RFCOMM fallback is deferred/not enabled in this batch.
 - Engine temperature sensor hardware is currently unconfigured (`available: false`, `source: "unconfigured"`).
 - ADS1115 fuel/battery readings are uncalibrated prototype potentiometer percentages (physical ADS1115 driver scheduled for Day 7B).
 - VersaTiles dark basemap (`https://tiles.versatiles.org/assets/styles/eclipse/style.json`) requires internet access; offline/WebGL-unavailable environments fall back to SVG route rendering.

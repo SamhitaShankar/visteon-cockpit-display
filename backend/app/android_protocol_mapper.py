@@ -13,7 +13,11 @@ from .models import (
     CockpitStatePatch,
     ConnectionState,
     LaneGuidance,
+    MediaState,
     NavigationState,
+    NotificationItem,
+    NotificationsState,
+    PlaybackState,
     SupportedCommand,
     VehicleState,
 )
@@ -61,6 +65,8 @@ def map_android_envelope_to_patch(
     envelope: dict[str, Any],
     current: CockpitSnapshot,
     now_ms: int | None = None,
+    artwork_cache: dict[str, tuple[bytes, str]] | None = None,
+    transport_hint: str = "ble",
 ) -> CockpitStatePatch | None:
     """Map a decoded Android JSON envelope into a normalized CockpitStatePatch."""
     msg_type = envelope.get("t")
@@ -71,27 +77,19 @@ def map_android_envelope_to_patch(
     ts_now = now_ms if now_ms is not None else int(time.time() * 1000)
 
     if msg_type == "dev_info":
-        return _map_dev_info(payload, current, ts_now)
+        return _map_dev_info(payload, current, ts_now, transport_hint=transport_hint)
     if msg_type == "veh_state":
         return _map_veh_state(payload, current, ts_now)
     if msg_type == "nav_state":
         return _map_nav_state(payload, current, ts_now)
+    if msg_type == "media_state":
+        return _map_media_state(payload, current, ts_now, artwork_cache)
+    if msg_type == "notif_event":
+        return _map_notif_event(payload, current, ts_now)
+    if msg_type == "notif_state":
+        return _map_notif_state(payload, current, ts_now)
 
-    # Known Day 7A.3 message types handled safely as no-op in Day 7A.2
-    if msg_type in {
-        "route_meta",
-        "route_chunk",
-        "route_end",
-        "route_clear",
-        "media_state",
-        "artwork_meta",
-        "artwork_chunk",
-        "artwork_end",
-        "notif_event",
-        "notif_state",
-    }:
-        return None
-
+    # Route and artwork chunked messages are handled by RouteTransferReceiver / ArtworkTransferReceiver
     return None
 
 
@@ -99,6 +97,7 @@ def _map_dev_info(
     p: dict[str, Any],
     current: CockpitSnapshot,
     now_ms: int,
+    transport_hint: str = "ble",
 ) -> CockpitStatePatch:
     avail = p.get("avail") if isinstance(p.get("avail"), dict) else {}
     raw_cmds = p.get("cmds")
@@ -113,13 +112,18 @@ def _map_dev_info(
     proto_ok = proto_v == 1 if isinstance(proto_v, int) else current.connection.protocol_compatible
 
     device_name = current.connection.device_name
-    if isinstance(p.get("model"), str) and p["model"].strip():
-        device_name = p["model"].strip()
+    for key in ("device_name", "friendly_name", "name", "model"):
+        candidate = p.get(key)
+        if isinstance(candidate, str) and candidate.strip():
+            device_name = candidate.strip()
+            break
 
+    tx_val = transport_hint if transport_hint in ("rfcomm", "ble") else current.connection.transport
     conn = current.connection.model_copy(
         update={
             "android_connected": True,
             "android_available": True,
+            "transport": tx_val,
             "protocol_compatible": proto_ok,
             "device_name": device_name,
             "last_comm_ms": now_ms,
@@ -307,3 +311,274 @@ def _map_nav_state(
     veh = current.vehicle.model_copy(update=veh_updates)
     conn = current.connection.model_copy(update={"last_comm_ms": now_ms})
     return CockpitStatePatch(connection=conn, vehicle=veh, navigation=nav)
+
+
+
+def _map_playback_state(raw_state: Any, permission_granted: bool, is_active: bool) -> PlaybackState:
+    if not permission_granted or not is_active:
+        return "idle"
+    s = str(raw_state or "").strip().upper()
+    if s in ("PLAYING", "PLAY"):
+        return "playing"
+    if s in ("PAUSED", "PAUSE"):
+        return "paused"
+    if s in ("STOPPED", "STOP"):
+        return "stopped"
+    if s in ("BUFFERING", "CONNECTING", "FAST_FORWARDING", "REWINDING"):
+        return "buffering"
+    return "idle"
+
+
+def _map_media_state(
+    p: dict[str, Any],
+    current: CockpitSnapshot,
+    now_ms: int,
+    artwork_cache: dict[str, tuple[bytes, str]] | None = None,
+) -> CockpitStatePatch:
+    perm = bool(p.get("perm", current.media.permission_granted))
+    is_active = bool(p.get("act", False))
+    playback_state = _map_playback_state(p.get("state"), perm, is_active)
+
+    source_app: str | None = None
+    for k in ("app", "pkg"):
+        val = p.get(k)
+        if isinstance(val, str) and val.strip():
+            source_app = val.strip()
+            break
+
+    acts_raw = p.get("acts") if isinstance(p.get("acts"), dict) else {}
+    supported_actions = [
+        name
+        for name in ("play", "pause", "next", "prev", "seek")
+        if bool(acts_raw.get(name, False))
+    ]
+
+    pos_ms_raw = p.get("pos_ms")
+    dur_ms_raw = p.get("dur_ms")
+    pos_ts_raw = p.get("pos_ts")
+    spd_raw = _finite_float(p.get("spd"))
+
+    vol_raw = p.get("vol")
+    max_vol_raw = p.get("max_vol")
+    vol_pct: float | None = current.media.volume_pct
+    max_steps: int | None = current.media.max_volume_steps
+    if isinstance(vol_raw, int) and isinstance(max_vol_raw, int) and max_vol_raw > 0:
+        vol_pct = round(max(0.0, min(100.0, (vol_raw / max_vol_raw) * 100.0)), 1)
+        max_steps = max_vol_raw
+
+    art_avail = bool(p.get("art", False))
+    art_id_raw = p.get("art_id")
+    art_id = (
+        art_id_raw.strip()
+        if art_avail and isinstance(art_id_raw, str) and art_id_raw.strip()
+        else None
+    )
+    art_url = (
+        f"/api/artwork/{art_id}"
+        if art_id is not None and artwork_cache is not None and art_id in artwork_cache
+        else None
+    )
+
+    media = MediaState(
+        source_app=source_app if is_active else None,
+        permission_granted=perm,
+        title=p.get("title").strip() if is_active and isinstance(p.get("title"), str) and p["title"].strip() else None,
+        artist=p.get("artist").strip() if is_active and isinstance(p.get("artist"), str) and p["artist"].strip() else None,
+        album=p.get("album").strip() if is_active and isinstance(p.get("album"), str) and p["album"].strip() else None,
+        playback_state=playback_state,
+        position_ms=int(pos_ms_raw) if is_active and isinstance(pos_ms_raw, int) and pos_ms_raw >= 0 else None,
+        duration_ms=int(dur_ms_raw) if is_active and isinstance(dur_ms_raw, int) and dur_ms_raw >= 0 else None,
+        playback_speed=spd_raw if is_active and spd_raw is not None and spd_raw >= 0 else None,
+        pos_monotonic_ms=int(pos_ts_raw) if is_active and isinstance(pos_ts_raw, int) and pos_ts_raw >= 0 else None,
+        receipt_ts_ms=now_ms,
+        supported_actions=supported_actions if is_active else [],
+        volume_pct=vol_pct,
+        max_volume_steps=max_steps,
+        artwork_id=art_id if is_active else None,
+        artwork_url=art_url if is_active else None,
+    )
+
+    conn = current.connection.model_copy(update={"last_comm_ms": now_ms})
+    caps = current.capabilities.model_copy(
+        update={
+            "android_permissions": current.capabilities.android_permissions.model_copy(
+                update={"notifications": perm}
+            )
+        }
+    )
+    return CockpitStatePatch(connection=conn, media=media, capabilities=caps)
+
+
+def _normalize_notif_source(p: dict[str, Any]) -> str:
+    cat = str(p.get("cat") or "").strip().upper()
+    if cat == "WHATSAPP":
+        return "WhatsApp"
+    if cat == "INSTAGRAM":
+        return "Instagram"
+    if cat == "SMS":
+        return "SMS"
+    if cat == "CALL":
+        return "Phone"
+    app = p.get("app")
+    if isinstance(app, str) and app.strip():
+        return app.strip()
+    pkg = p.get("pkg")
+    if isinstance(pkg, str) and pkg.strip():
+        return pkg.strip()
+    return "Android"
+
+
+def _to_notification_item(p: dict[str, Any], now_ms: int) -> NotificationItem | None:
+    eid = str(p.get("eid") or "").strip()
+    if not eid:
+        return None
+
+    op = str(p.get("op") or "POSTED").strip().upper()
+    lifecycle = "removed" if op == "REMOVED" else ("updated" if op == "UPDATED" else "posted")
+
+    ev_type = str(p.get("type") or "").strip().upper()
+    cat = str(p.get("cat") or "").strip().upper()
+    category = "call" if (ev_type == "CALL" or cat == "CALL") else "message"
+
+    prio_raw = str(p.get("prio") or "NORMAL").strip().upper()
+    priority = (
+        prio_raw.lower()
+        if prio_raw in ("LOW", "NORMAL", "HIGH", "URGENT")
+        else "normal"
+    )
+
+    priv_raw = str(p.get("priv") or "FULL").strip().upper()
+    is_private = priv_raw != "FULL"
+
+    sender = p.get("sender").strip() if isinstance(p.get("sender"), str) and p["sender"].strip() else None
+    grp = p.get("grp").strip() if isinstance(p.get("grp"), str) and p["grp"].strip() else None
+    raw_preview = p.get("preview").strip() if isinstance(p.get("preview"), str) and p["preview"].strip() else None
+    preview = None if is_private else raw_preview
+
+    ts_raw = p.get("ts_ms")
+    ts_ms = int(ts_raw) if isinstance(ts_raw, int) and ts_raw >= 0 else now_ms
+
+    exp_raw = p.get("exp_ms")
+    ttl_raw = p.get("ttl_ms")
+    expires_ms: int | None = None
+    if isinstance(exp_raw, int) and exp_raw >= 0:
+        expires_ms = exp_raw
+    elif isinstance(ttl_raw, int) and ttl_raw > 0:
+        expires_ms = now_ms + ttl_raw
+
+    return NotificationItem(
+        id=eid,
+        lifecycle=lifecycle,  # type: ignore[arg-type]
+        category=category,  # type: ignore[arg-type]
+        source=_normalize_notif_source(p),
+        priority=priority,  # type: ignore[arg-type]
+        sender=sender,
+        title=grp or sender,
+        preview=preview,
+        private=is_private,
+        ts_ms=ts_ms,
+        expires_ms=expires_ms,
+        dismissed_locally=False,
+    )
+
+
+def _prune_expired_notifications(items: list[NotificationItem], now_ms: int) -> list[NotificationItem]:
+    return [
+        item
+        for item in items
+        if item.expires_ms is None or item.expires_ms > now_ms
+    ]
+
+
+def _upsert_notification(
+    items: list[NotificationItem],
+    new_item: NotificationItem,
+    limit: int | None = None,
+) -> list[NotificationItem]:
+    filtered = [item for item in items if item.id != new_item.id]
+    updated = [new_item, *filtered]
+    if limit is not None:
+        return updated[:limit]
+    return updated
+
+
+def _map_notif_event(
+    p: dict[str, Any],
+    current: CockpitSnapshot,
+    now_ms: int,
+) -> CockpitStatePatch | None:
+    item = _to_notification_item(p, now_ms)
+    if item is None:
+        return None
+
+    active = _prune_expired_notifications(current.notifications.active, now_ms)
+    history = _prune_expired_notifications(current.notifications.history, now_ms)
+    incoming_call = current.notifications.incoming_call
+
+    if item.category == "call":
+        call_state = str(p.get("call_state") or "").strip().upper()
+        if item.lifecycle == "removed" or call_state in ("ENDED", "IDLE", "MISSED", "DISCONNECTED"):
+            if incoming_call is not None and incoming_call.id == item.id:
+                incoming_call = None
+            elif call_state in ("ENDED", "IDLE"):
+                incoming_call = None
+            history = _upsert_notification(history, item.model_copy(update={"lifecycle": "removed"}), limit=50)
+        else:
+            incoming_call = item
+            history = _upsert_notification(history, item, limit=50)
+    else:
+        if item.lifecycle == "removed":
+            active = [existing for existing in active if existing.id != item.id]
+        else:
+            active = _upsert_notification(active, item)
+            history = _upsert_notification(history, item, limit=50)
+
+    notif_state = NotificationsState(
+        incoming_call=incoming_call,
+        active=active,
+        history=history,
+        warnings=current.notifications.warnings,
+    )
+    conn = current.connection.model_copy(update={"last_comm_ms": now_ms})
+    return CockpitStatePatch(connection=conn, notifications=notif_state)
+
+
+def _map_notif_state(
+    p: dict[str, Any],
+    current: CockpitSnapshot,
+    now_ms: int,
+) -> CockpitStatePatch:
+    perm = bool(p.get("perm", current.capabilities.android_permissions.notifications))
+    active = _prune_expired_notifications(current.notifications.active, now_ms)
+    history = _prune_expired_notifications(current.notifications.history, now_ms)
+
+    raw_call = p.get("call")
+    incoming_call: NotificationItem | None = None
+    if isinstance(raw_call, dict):
+        parsed_call = _to_notification_item(raw_call, now_ms)
+        if parsed_call is not None and parsed_call.lifecycle != "removed":
+            incoming_call = parsed_call
+            history = _upsert_notification(history, parsed_call, limit=50)
+
+    raw_msg = p.get("msg")
+    if isinstance(raw_msg, dict):
+        parsed_msg = _to_notification_item(raw_msg, now_ms)
+        if parsed_msg is not None and parsed_msg.lifecycle != "removed":
+            active = _upsert_notification(active, parsed_msg)
+            history = _upsert_notification(history, parsed_msg, limit=50)
+
+    notif_state = NotificationsState(
+        incoming_call=incoming_call,
+        active=active,
+        history=history,
+        warnings=current.notifications.warnings,
+    )
+    conn = current.connection.model_copy(update={"last_comm_ms": now_ms})
+    caps = current.capabilities.model_copy(
+        update={
+            "android_permissions": current.capabilities.android_permissions.model_copy(
+                update={"notifications": perm}
+            )
+        }
+    )
+    return CockpitStatePatch(connection=conn, notifications=notif_state, capabilities=caps)

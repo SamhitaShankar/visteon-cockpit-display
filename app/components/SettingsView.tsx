@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   IconBell,
   IconBluetooth,
@@ -20,6 +20,7 @@ import {
   type ThemePreference,
 } from "@/store/cockpitStore";
 import { sendCockpitCommand } from "@/lib/cockpitCommands";
+import { cockpitWsClient } from "@/ws/cockpitWsClient";
 import {
   deriveBluetoothStatus,
   deriveGpsStatus,
@@ -78,6 +79,58 @@ function ToggleRow({
 
 export function SettingsView() {
   const [section, setSection] = useState<SettingsSection>("appearance");
+  const [authStatus, setAuthStatus] = useState<{
+    authorized: boolean;
+    localhost: boolean;
+    token_required: boolean;
+  } | null>(null);
+  const [tokenInput, setTokenInput] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+
+  useEffect(() => {
+    if (section !== "connection") return;
+    let cancelled = false;
+    fetch("/api/auth/status", { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data) setAuthStatus(data);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [section]);
+
+  const handleAuthorizeDisplay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      const res = await fetch("/api/auth/session", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "X-Visteon-Token": tokenInput.trim(),
+        },
+      });
+      if (!res.ok) {
+        setAuthError("Invalid access token");
+        return;
+      }
+      setTokenInput("");
+      const statusRes = await fetch("/api/auth/status", { credentials: "same-origin" });
+      if (statusRes.ok) {
+        setAuthStatus(await statusRes.json());
+      }
+      cockpitWsClient.disconnect();
+      cockpitWsClient.connect();
+    } catch {
+      setAuthError("Could not reach backend");
+    } finally {
+      setAuthBusy(false);
+    }
+  };
   const prefs = usePreferences();
   const updatePrefs = useUpdatePreferences();
   const resetPrefs = useCockpitStore((s) => s.resetPreferences);
@@ -329,6 +382,46 @@ export function SettingsView() {
                   </div>
                 </div>
               ))}
+
+              <div className="rounded-xl border border-border/50 bg-muted/20 px-3.5 py-3 sm:col-span-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
+                      Remote Control Authorization
+                    </div>
+                    <div className="mt-0.5 text-sm font-semibold">
+                      {authStatus === null
+                        ? "Checking..."
+                        : authStatus.authorized
+                          ? authStatus.localhost
+                            ? "Localhost Display (Authorized)"
+                            : "Trusted Display (Authorized)"
+                          : "Read-Only (Authorization Required)"}
+                    </div>
+                  </div>
+                </div>
+                {authStatus && !authStatus.authorized && authStatus.token_required && (
+                  <form onSubmit={handleAuthorizeDisplay} className="mt-2.5 flex gap-2">
+                    <input
+                      type="password"
+                      value={tokenInput}
+                      onChange={(e) => setTokenInput(e.target.value)}
+                      placeholder="Enter Pi access token"
+                      className="min-w-0 flex-1 rounded-lg border border-border/70 bg-background/70 px-3 py-1.5 text-xs focus:border-primary focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={authBusy || !tokenInput.trim()}
+                      className="rounded-lg border border-primary/50 bg-primary/15 px-3 py-1.5 text-xs font-medium text-primary hover:bg-primary/25 disabled:opacity-50"
+                    >
+                      {authBusy ? "Authorizing..." : "Authorize"}
+                    </button>
+                  </form>
+                )}
+                {authError && (
+                  <div className="mt-1.5 text-xs text-red-400">{authError}</div>
+                )}
+              </div>
             </div>
           )}
 

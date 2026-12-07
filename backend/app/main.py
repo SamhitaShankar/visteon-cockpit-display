@@ -23,7 +23,13 @@ from .models import (
     PROTOCOL_VERSION,
     ServerEnvelope,
 )
-from .security import is_control_authorized, is_origin_allowed, is_read_authorized
+from .security import (
+    extract_token,
+    is_control_authorized,
+    is_localhost_client,
+    is_origin_allowed,
+    is_read_authorized,
+)
 from .state_manager import CockpitStateManager
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -180,6 +186,38 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
             "data": data,
         }
 
+    @app.get("/api/auth/status")
+    async def auth_status(request: Request) -> dict[str, object]:
+        client_host = request.client.host if request.client else None
+        headers = dict(request.headers)
+        return {
+            "authorized": is_control_authorized(client_host, headers),
+            "localhost": is_localhost_client(client_host),
+            "token_required": bool(os.getenv("VISTEON_ACCESS_TOKEN", "").strip()),
+        }
+
+    @app.post("/api/auth/session")
+    async def create_auth_session(request: Request, response: Response) -> dict[str, object]:
+        expected = os.getenv("VISTEON_ACCESS_TOKEN", "").strip()
+        headers = dict(request.headers)
+        if expected:
+            provided = extract_token(headers)
+            if not provided or provided != expected:
+                raise HTTPException(status_code=401, detail="Invalid access token")
+            response.set_cookie(
+                key="visteon_session",
+                value=provided,
+                httponly=True,
+                samesite="lax",
+                path="/",
+            )
+        return {"ok": True, "authorized": True}
+
+    @app.delete("/api/auth/session")
+    async def clear_auth_session(response: Response) -> dict[str, object]:
+        response.delete_cookie(key="visteon_session", path="/")
+        return {"ok": True, "authorized": False}
+
     @app.get("/api/map-config")
     async def map_config() -> dict[str, object]:
         return get_map_config()
@@ -292,22 +330,39 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
                             }
                             patch = None
                         else:
+                            ble_forwarded_cmds = (
+                                "PING",
+                                "GET_CAPABILITIES",
+                                "GET_SYNC",
+                                "GET_NAV",
+                                "GET_ROUTE",
+                                "GET_VEHICLE",
+                                "MUTE_NAV",
+                                "UNMUTE_NAV",
+                                "STOP_NAV",
+                                "MEDIA_GET_STATE",
+                                "MEDIA_PLAY",
+                                "MEDIA_PAUSE",
+                                "MEDIA_NEXT",
+                                "MEDIA_PREV",
+                                "MEDIA_SEEK",
+                                "MEDIA_SET_VOLUME",
+                            )
                             if (
                                 manager.source_mode == "live"
-                                and cmd_name
-                                in (
-                                    "PING",
-                                    "GET_SYNC",
-                                    "GET_NAV",
-                                    "GET_VEHICLE",
-                                    "MUTE_NAV",
-                                    "UNMUTE_NAV",
-                                    "STOP_NAV",
-                                )
+                                and cmd_name in ble_forwarded_cmds
                                 and ble_transport.session.session_authorized
                             ):
+                                ble_args = dict(cmd_args)
+                                if cmd_name == "MEDIA_SEEK" and "position_ms" in ble_args and "pos_ms" not in ble_args:
+                                    ble_args["pos_ms"] = ble_args["position_ms"]
+                                if cmd_name == "MEDIA_SET_VOLUME" and "volume_pct" in ble_args and "vol" not in ble_args:
+                                    pct = float(ble_args["volume_pct"])
+                                    steps = manager.snapshot.media.max_volume_steps or 15
+                                    ble_args["vol"] = max(0, min(steps, round((pct / 100.0) * steps)))
+
                                 ok, code, message, data = await ble_transport.session.send_command(
-                                    cmd_name, cmd_args
+                                    cmd_name, ble_args
                                 )
                                 res = CommandResultPayload(
                                     req_id=msg.req_id,
@@ -320,7 +375,17 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
                                 )
                                 res_payload = res.model_dump(mode="json")
                                 patch = None
-                                if ok and cmd_name in ("MUTE_NAV", "UNMUTE_NAV", "STOP_NAV"):
+                                if ok and cmd_name in (
+                                    "MUTE_NAV",
+                                    "UNMUTE_NAV",
+                                    "STOP_NAV",
+                                    "MEDIA_PLAY",
+                                    "MEDIA_PAUSE",
+                                    "MEDIA_NEXT",
+                                    "MEDIA_PREV",
+                                    "MEDIA_SEEK",
+                                    "MEDIA_SET_VOLUME",
+                                ):
                                     _, patch = manager.handle_command(
                                         msg.req_id, cmd_name, cmd_args
                                     )

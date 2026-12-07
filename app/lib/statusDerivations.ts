@@ -356,24 +356,6 @@ export function deriveSystemSummary(
       tone: "amber",
     };
   }
-  const missingSensors: string[] = [];
-  if (!sensors?.fuel.available) missingSensors.push("Fuel");
-  if (!sensors?.battery.available) missingSensors.push("Battery");
-  if (!sensors?.engine_temp.available) missingSensors.push("Engine temperature");
-  if (missingSensors.length === 1) {
-    return {
-      label: `${missingSensors[0]} unavailable`,
-      detail: "Other vehicle instruments active.",
-      tone: "neutral",
-    };
-  }
-  if (missingSensors.length > 1) {
-    return {
-      label: "Sensor readings unavailable",
-      detail: `${missingSensors.join(", ")} unavailable.`,
-      tone: "neutral",
-    };
-  }
   const infoWarn = activeWarnings.find((w) => w.severity === "info");
   if (infoWarn) {
     return {
@@ -381,6 +363,26 @@ export function deriveSystemSummary(
       detail: "Check Vehicle Alerts for details.",
       tone: "neutral",
     };
+  }
+  if (connection.sensors_available) {
+    const missingSensors: string[] = [];
+    if (!sensors?.fuel.available) missingSensors.push("Fuel");
+    if (!sensors?.battery.available) missingSensors.push("Battery");
+    if (!sensors?.engine_temp.available) missingSensors.push("Engine temperature");
+    if (missingSensors.length === 1) {
+      return {
+        label: `${missingSensors[0]} unavailable`,
+        detail: "Other vehicle instruments active.",
+        tone: "neutral",
+      };
+    }
+    if (missingSensors.length > 1) {
+      return {
+        label: "Sensor readings unavailable",
+        detail: `${missingSensors.join(", ")} unavailable.`,
+        tone: "neutral",
+      };
+    }
   }
   return {
     label: "All systems normal",
