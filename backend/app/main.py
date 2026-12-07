@@ -6,15 +6,19 @@ import asyncio
 import json
 import os
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
+from .ble_gatt_server import BleConfig, BluezBleTransport
 from .models import (
     BrowserMessage,
+    CockpitStatePatch,
+    CommandResultPayload,
     MAX_WS_MESSAGE_BYTES,
     PROTOCOL_VERSION,
     ServerEnvelope,
@@ -94,9 +98,10 @@ def get_map_config() -> dict[str, object]:
 
 
 def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
-    app = FastAPI(title="Visteon Cockpit Reference Backend", version="1.0.0")
     manager = CockpitStateManager(source_mode=source_mode)
     clients: set[WebSocket] = set()
+    ble_config = BleConfig.from_env()
+    transport_mode = os.getenv("VISTEON_TRANSPORT", "ble").strip().lower()
 
     async def broadcast(envelope: ServerEnvelope) -> None:
         text = envelope.model_dump_json()
@@ -109,6 +114,32 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
         for ws in stale:
             clients.discard(ws)
 
+    async def on_ble_patch(patch: CockpitStatePatch) -> None:
+        await broadcast(manager.apply_patch(patch))
+
+    ble_transport = BluezBleTransport(manager, ble_config, on_patch=on_ble_patch)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if (
+            manager.source_mode == "live"
+            and ble_config.enabled
+            and transport_mode in ("ble", "auto")
+        ):
+            await ble_transport.start()
+        try:
+            yield
+        finally:
+            await ble_transport.stop()
+
+    app = FastAPI(
+        title="Visteon Cockpit Reference Backend",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    app.state.ble_transport = ble_transport
+    app.state.state_manager = manager
+
     @app.get("/api/health")
     async def health() -> dict[str, object]:
         return {
@@ -117,6 +148,36 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
             "session_id": manager.session_id,
             "rev": manager.rev,
             "source_mode": manager.source_mode,
+            "ble": {
+                "enabled": ble_config.enabled,
+                "transport": transport_mode,
+                "running": ble_transport._started,
+                "advertising": ble_transport.session.advertising_registered,
+                "android_connected": ble_transport.session.session_authorized,
+                "notify_subscribed": ble_transport.session.notify_subscribed,
+                "negotiated_mtu": ble_transport.session.negotiated_mtu,
+            },
+        }
+
+    @app.post("/api/diag/ble-command")
+    async def diag_ble_command(
+        request: Request,
+        body: dict[str, object] = Body(default_factory=dict),
+    ) -> dict[str, object]:
+        client_host = request.client.host if request.client else None
+        if not is_control_authorized(client_host, dict(request.headers)):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        cmd = str(body.get("cmd", "PING")).strip().upper() or "PING"
+        args = body.get("args")
+        if not isinstance(args, dict):
+            args = {}
+        ok, code, message, data = await ble_transport.session.send_command(cmd, args)
+        return {
+            "ok": ok,
+            "cmd": cmd,
+            "code": code,
+            "message": message,
+            "data": data,
         }
 
     @app.get("/api/map-config")
@@ -231,10 +292,43 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
                             }
                             patch = None
                         else:
-                            res, patch = manager.handle_command(
-                                msg.req_id, cmd_name, cmd_args
-                            )
-                            res_payload = res.model_dump(mode="json")
+                            if (
+                                manager.source_mode == "live"
+                                and cmd_name
+                                in (
+                                    "PING",
+                                    "GET_SYNC",
+                                    "GET_NAV",
+                                    "GET_VEHICLE",
+                                    "MUTE_NAV",
+                                    "UNMUTE_NAV",
+                                    "STOP_NAV",
+                                )
+                                and ble_transport.session.session_authorized
+                            ):
+                                ok, code, message, data = await ble_transport.session.send_command(
+                                    cmd_name, cmd_args
+                                )
+                                res = CommandResultPayload(
+                                    req_id=msg.req_id,
+                                    cmd=cmd_name,
+                                    status="confirmed" if ok else "failed",
+                                    ok=ok,
+                                    code=code,
+                                    message=message,
+                                    data=data,
+                                )
+                                res_payload = res.model_dump(mode="json")
+                                patch = None
+                                if ok and cmd_name in ("MUTE_NAV", "UNMUTE_NAV", "STOP_NAV"):
+                                    _, patch = manager.handle_command(
+                                        msg.req_id, cmd_name, cmd_args
+                                    )
+                            else:
+                                res, patch = manager.handle_command(
+                                    msg.req_id, cmd_name, cmd_args
+                                )
+                                res_payload = res.model_dump(mode="json")
                         cmd_res_env = ServerEnvelope(
                             v=PROTOCOL_VERSION,
                             type="cmd_res",

@@ -1,0 +1,689 @@
+"""Raspberry Pi BlueZ BLE GATT Server & Android BLE session controller."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+from .android_protocol_mapper import map_android_envelope_to_patch
+from .ble_protocol import (
+    CHAR_COMMAND_NOTIFY_UUID,
+    CHAR_COMMAND_RESULT_WRITE_UUID,
+    CHAR_DEVICE_INFO_READ_UUID,
+    CHAR_TELEMETRY_WRITE_UUID,
+    MIN_ATT_PAYLOAD_BYTES,
+    SERVICE_UUID,
+    BlePacketReassembler,
+    compute_att_payload_size,
+    decode_android_envelope,
+    encode_command_envelope,
+    encode_pi_device_info,
+    fragment_message,
+)
+from .models import CockpitStatePatch, CommandResultPayload
+from .state_manager import CockpitStateManager
+
+logger = logging.getLogger("visteon.ble")
+
+
+@dataclass
+class BleConfig:
+    enabled: bool = False
+    adapter: str = "hci0"
+    local_name: str = "Visteon-Pi"
+    auth_policy: str = "open_lab"  # "paired_or_allowlist" | "allowlist" | "open_lab"
+    allowed_devices: set[str] = field(default_factory=set)
+    command_timeout_s: float = 5.0
+    notify_pace_s: float = 0.015
+    register_retries: int = 3
+    register_retry_delay_s: float = 2.0
+
+    @classmethod
+    def from_env(cls) -> BleConfig:
+        transport = os.getenv("VISTEON_TRANSPORT", "ble").strip().lower()
+        enabled_env = os.getenv("VISTEON_BLE_ENABLED", "false").strip().lower()
+        enabled = enabled_env == "true" and transport in ("ble", "auto")
+        raw_allowed = os.getenv("VISTEON_BLE_ALLOWED_DEVICES", "")
+        allowed = {
+            item.strip().upper()
+            for item in raw_allowed.split(",")
+            if item.strip()
+        }
+        local_name = os.getenv("VISTEON_BLE_LOCAL_NAME", "Visteon-Pi").strip() or "Visteon-Pi"
+        return cls(
+            enabled=enabled,
+            adapter=os.getenv("VISTEON_BLE_ADAPTER", "hci0").strip() or "hci0",
+            local_name=local_name[:20],
+            auth_policy=os.getenv("VISTEON_BLE_AUTH_POLICY", "open_lab").strip().lower(),
+            allowed_devices=allowed,
+        )
+
+
+@dataclass
+class _PendingBleCommand:
+    req_id: str
+    msg_id: int
+    cmd: str
+    sent_monotonic: float
+    future: asyncio.Future[tuple[bool, str | None, str | None, dict[str, Any] | None]]
+
+
+class BleSessionController:
+    """Pure-Python BLE GATT session, authorization, reassembly, and command state."""
+
+    def __init__(
+        self,
+        state_manager: CockpitStateManager,
+        config: BleConfig,
+        on_patch: Callable[[CockpitStatePatch], Awaitable[None]] | None = None,
+        on_notify_packet: Callable[[bytes], Awaitable[None]] | None = None,
+    ) -> None:
+        self.state_manager = state_manager
+        self.config = config
+        self._on_patch = on_patch
+        self._on_notify_packet = on_notify_packet
+
+        self.adapter_available: bool = False
+        self.gatt_registered: bool = False
+        self.advertising_registered: bool = False
+        self.notify_subscribed: bool = False
+
+        self.active_device_path: str | None = None
+        self.active_device_address: str | None = None
+        self.negotiated_mtu: int | None = None
+        self.session_authorized: bool = False
+
+        self._telemetry_reassembler = BlePacketReassembler()
+        self._cmd_res_reassembler = BlePacketReassembler()
+        self._next_msg_id: int = 1
+        self._pending_cmds: dict[int, _PendingBleCommand] = {}
+        self._send_lock = asyncio.Lock()
+
+    def _allocate_msg_id(self) -> int:
+        mid = self._next_msg_id
+        self._next_msg_id = 1 if self._next_msg_id >= 0xFFFF else self._next_msg_id + 1
+        return mid
+
+    @staticmethod
+    def extract_address_from_device_path(device_path: str | None) -> str | None:
+        if not device_path:
+            return None
+        tail = device_path.rsplit("/", 1)[-1]
+        if tail.startswith("dev_"):
+            return tail[4:].replace("_", ":").upper()
+        return None
+
+    def is_device_authorized(
+        self,
+        device_path: str | None,
+        paired_or_trusted: bool = False,
+    ) -> bool:
+        addr = self.extract_address_from_device_path(device_path)
+        policy = self.config.auth_policy
+        if policy == "open_lab":
+            return True
+        if addr and addr in self.config.allowed_devices:
+            return True
+        if device_path and device_path.upper() in self.config.allowed_devices:
+            return True
+        if policy == "paired_or_allowlist" and paired_or_trusted:
+            return True
+        return False
+
+    def validate_and_bind_device(
+        self,
+        device_path: str | None,
+        paired_or_trusted: bool = False,
+        mtu: int | None = None,
+    ) -> tuple[bool, str | None]:
+        if not self.is_device_authorized(device_path, paired_or_trusted):
+            return (False, "Unauthorized BLE device")
+
+        if self.active_device_path is not None and device_path is not None:
+            if self.active_device_path != device_path:
+                return (False, "Another Android BLE session is already active")
+
+        if self.active_device_path is None and device_path is not None:
+            self.active_device_path = device_path
+            self.active_device_address = self.extract_address_from_device_path(device_path)
+            self.session_authorized = True
+
+        if mtu is not None and mtu >= 23:
+            self.negotiated_mtu = mtu
+
+        return (True, None)
+
+    def set_notify_subscribed(self, subscribed: bool) -> None:
+        self.notify_subscribed = subscribed
+
+    def read_device_info_bytes(self) -> bytes:
+        return encode_pi_device_info(self.config.local_name)
+
+    async def handle_telemetry_write(
+        self,
+        packet: bytes,
+        device_path: str | None = None,
+        paired_or_trusted: bool = False,
+        mtu: int | None = None,
+    ) -> tuple[bool, str | None]:
+        ok, err = self.validate_and_bind_device(device_path, paired_or_trusted, mtu)
+        if not ok:
+            return (False, err)
+
+        res = self._telemetry_reassembler.on_packet_received(packet)
+        if res.status == "pending":
+            return (True, None)
+        if res.status == "rejected" or res.payload is None:
+            return (False, res.reason or "Rejected telemetry fragment")
+
+        try:
+            env = decode_android_envelope(res.payload)
+        except (UnicodeDecodeError, ValueError) as exc:
+            return (False, f"Invalid telemetry JSON: {exc}")
+
+        if env.get("t") == "dev_info":
+            max_mtu = env["p"].get("max_mtu")
+            if isinstance(max_mtu, int) and max_mtu >= 23:
+                self.negotiated_mtu = max_mtu
+
+        patch = map_android_envelope_to_patch(env, self.state_manager.snapshot)
+        if patch is not None:
+            # Ensure BLE transport is marked active in live mode
+            if patch.connection is not None:
+                patch.connection = patch.connection.model_copy(
+                    update={"transport": "ble", "android_connected": True}
+                )
+            else:
+                patch.connection = self.state_manager.snapshot.connection.model_copy(
+                    update={"transport": "ble", "android_connected": True}
+                )
+            if self._on_patch is not None:
+                await self._on_patch(patch)
+
+        return (True, None)
+
+    async def handle_command_result_write(
+        self,
+        packet: bytes,
+        device_path: str | None = None,
+        paired_or_trusted: bool = False,
+        mtu: int | None = None,
+    ) -> tuple[bool, str | None]:
+        ok, err = self.validate_and_bind_device(device_path, paired_or_trusted, mtu)
+        if not ok:
+            return (False, err)
+
+        res = self._cmd_res_reassembler.on_packet_received(packet)
+        if res.status == "pending":
+            return (True, None)
+        if res.status == "rejected" or res.payload is None:
+            return (False, res.reason or "Rejected command result fragment")
+
+        try:
+            env = decode_android_envelope(res.payload)
+        except (UnicodeDecodeError, ValueError) as exc:
+            return (False, f"Invalid command result JSON: {exc}")
+
+        if env.get("t") != "cmd_res":
+            return (False, f"Unexpected message type on cmd_res char: {env.get('t')}")
+
+        p = env["p"]
+        req_id_int = p.get("req_id")
+        if not isinstance(req_id_int, int):
+            return (False, "Missing integer req_id in cmd_res")
+
+        pending = self._pending_cmds.pop(req_id_int, None)
+        if pending is not None and not pending.future.done():
+            rtt_ms = round((time.monotonic() - pending.sent_monotonic) * 1000.0, 1)
+            ok_flag = bool(p.get("ok", False))
+            code = p.get("code") if isinstance(p.get("code"), str) else None
+            msg = p.get("msg") if isinstance(p.get("msg"), str) else None
+            data = p.get("data") if isinstance(p.get("data"), dict) else {}
+            data = {**data, "rtt_ms": rtt_ms}
+            pending.future.set_result((ok_flag, code, msg, data))
+
+        return (True, None)
+
+    async def send_command(
+        self,
+        cmd: str,
+        args: dict[str, Any] | None = None,
+    ) -> tuple[bool, str | None, str | None, dict[str, Any] | None]:
+        if not self.session_authorized or self.active_device_path is None:
+            return (False, "ANDROID_DISCONNECTED", "Android BLE device is not connected", None)
+        if not self.notify_subscribed or self._on_notify_packet is None:
+            return (False, "NOTIFY_NOT_READY", "Android has not subscribed to command notifications", None)
+
+        loop = asyncio.get_running_loop()
+        async with self._send_lock:
+            msg_id = self._allocate_msg_id()
+            try:
+                raw_json = encode_command_envelope(msg_id, cmd, args)
+                att_payload = (
+                    compute_att_payload_size(self.negotiated_mtu)
+                    if self.negotiated_mtu is not None
+                    else MIN_ATT_PAYLOAD_BYTES
+                )
+                packets = fragment_message(msg_id, raw_json, att_payload_size=att_payload)
+            except ValueError as exc:
+                return (False, "ENCODE_ERROR", str(exc), None)
+
+            fut: asyncio.Future[tuple[bool, str | None, str | None, dict[str, Any] | None]] = (
+                loop.create_future()
+            )
+            self._pending_cmds[msg_id] = _PendingBleCommand(
+                req_id=str(msg_id),
+                msg_id=msg_id,
+                cmd=cmd,
+                sent_monotonic=time.monotonic(),
+                future=fut,
+            )
+
+            try:
+                for idx, pkt in enumerate(packets):
+                    await self._on_notify_packet(pkt)
+                    if idx < len(packets) - 1 and self.config.notify_pace_s > 0:
+                        await asyncio.sleep(self.config.notify_pace_s)
+            except Exception as exc:
+                self._pending_cmds.pop(msg_id, None)
+                return (False, "NOTIFY_FAILED", f"Failed to send BLE notification: {exc}", None)
+
+        try:
+            return await asyncio.wait_for(fut, timeout=self.config.command_timeout_s)
+        except asyncio.TimeoutError:
+            self._pending_cmds.pop(msg_id, None)
+            return (False, "TIMED_OUT", f"BLE command {cmd} timed out", None)
+
+    async def handle_disconnect(self) -> None:
+        self.active_device_path = None
+        self.active_device_address = None
+        self.negotiated_mtu = None
+        self.session_authorized = False
+        self.notify_subscribed = False
+        self._telemetry_reassembler.reset()
+        self._cmd_res_reassembler.reset()
+
+        for msg_id, pending in list(self._pending_cmds.items()):
+            if not pending.future.done():
+                pending.future.set_result(
+                    (False, "ANDROID_DISCONNECTED", "BLE device disconnected", None)
+                )
+            self._pending_cmds.pop(msg_id, None)
+
+        # Invalidate stale Android telemetry in CockpitStateManager
+        snap = self.state_manager.snapshot
+        conn = snap.connection.model_copy(
+            update={
+                "android_connected": False,
+                "android_available": False,
+                "transport": "none",
+                "device_name": None,
+            }
+        )
+        veh = snap.vehicle.model_copy(
+            update={
+                "speed_kmh": None,
+                "accel_mps2": None,
+                "speed_limit_kmh": None,
+                "speed_limit_valid": False,
+                "lat": None,
+                "lon": None,
+                "heading_deg": None,
+                "gps_accuracy_m": None,
+                "gps_valid": False,
+                "moving": False,
+                "android_tracking": False,
+            }
+        )
+        nav = snap.navigation.model_copy(
+            update={
+                "active": False,
+                "session_id": None,
+                "route_id": None,
+                "instruction": None,
+                "lanes": [],
+                "step_distance_m": None,
+                "remaining_distance_m": None,
+                "remaining_time_s": None,
+                "eta_ms": None,
+            }
+        )
+        patch = CockpitStatePatch(connection=conn, vehicle=veh, navigation=nav)
+        if self._on_patch is not None:
+            await self._on_patch(patch)
+
+
+class BluezBleTransport:
+    """BlueZ D-Bus GATT Server + LEAdvertisement1 lifecycle manager for Raspberry Pi."""
+
+    APP_PATH = "/com/visteon/cockpit"
+    SERVICE_PATH = "/com/visteon/cockpit/service0"
+    ADV_PATH = "/com/visteon/cockpit/adv0"
+
+    def __init__(
+        self,
+        state_manager: CockpitStateManager,
+        config: BleConfig,
+        on_patch: Callable[[CockpitStatePatch], Awaitable[None]],
+    ) -> None:
+        self.config = config
+        self.session = BleSessionController(
+            state_manager=state_manager,
+            config=config,
+            on_patch=on_patch,
+            on_notify_packet=self._emit_command_notify,
+        )
+        self._bus: Any = None
+        self._adapter_path = f"/org/bluez/{config.adapter}"
+        self._cmd_char_iface: Any = None
+        self._started = False
+
+    async def _emit_command_notify(self, packet: bytes) -> None:
+        if self._cmd_char_iface is None:
+            raise RuntimeError("Command notify characteristic is not exported")
+        self._cmd_char_iface.send_notify(packet)
+
+    async def start(self) -> bool:
+        if not self.config.enabled:
+            logger.info("BLE GATT transport disabled by configuration")
+            return False
+
+        try:
+            from dbus_next import BusType, DBusError, Variant  # type: ignore[import-not-found]
+            from dbus_next.aio import MessageBus  # type: ignore[import-not-found]
+            from dbus_next.service import (  # type: ignore[import-not-found]
+                ServiceInterface,
+                dbus_property,
+                method,
+                PropertyAccess,
+            )
+        except Exception as exc:
+            logger.warning("dbus-next unavailable; BLE GATT server disabled: %s", exc)
+            return False
+
+        try:
+            self._bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        except Exception as exc:
+            logger.warning("Could not connect to system D-Bus for BlueZ: %s", exc)
+            return False
+
+        session = self.session
+        service_path = self.SERVICE_PATH
+        adv_path = self.ADV_PATH
+        local_name = self.config.local_name
+
+        class GattService(ServiceInterface):
+            def __init__(self) -> None:
+                super().__init__("org.bluez.GattService1")
+
+            @dbus_property(access=PropertyAccess.READ)
+            def UUID(self) -> "s":  # type: ignore[name-defined]
+                return SERVICE_UUID
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Primary(self) -> "b":  # type: ignore[name-defined]
+                return True
+
+        class TelemetryWriteChar(ServiceInterface):
+            def __init__(self) -> None:
+                super().__init__("org.bluez.GattCharacteristic1")
+
+            @dbus_property(access=PropertyAccess.READ)
+            def UUID(self) -> "s":  # type: ignore[name-defined]
+                return CHAR_TELEMETRY_WRITE_UUID
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Service(self) -> "o":  # type: ignore[name-defined]
+                return service_path
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Flags(self) -> "as":  # type: ignore[name-defined]
+                return ["write", "write-without-response"]
+
+            @method()
+            async def WriteValue(self, value: "ay", options: "a{sv}"):  # type: ignore[name-defined]
+                offset = options.get("offset").value if "offset" in options else 0
+                if offset != 0:
+                    raise DBusError("org.bluez.Error.InvalidOffset", "Offset not supported")
+                dev_path = options.get("device").value if "device" in options else None
+                mtu = options.get("mtu").value if "mtu" in options else None
+                ok, err = await session.handle_telemetry_write(
+                    bytes(value), device_path=dev_path, mtu=mtu
+                )
+                if not ok:
+                    if err and "Unauthorized" in err:
+                        raise DBusError("org.bluez.Error.NotAuthorized", err)
+                    raise DBusError("org.bluez.Error.Failed", err or "Write failed")
+
+        class CommandNotifyChar(ServiceInterface):
+            def __init__(self) -> None:
+                super().__init__("org.bluez.GattCharacteristic1")
+                self._value: bytes = b""
+
+            @dbus_property(access=PropertyAccess.READ)
+            def UUID(self) -> "s":  # type: ignore[name-defined]
+                return CHAR_COMMAND_NOTIFY_UUID
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Service(self) -> "o":  # type: ignore[name-defined]
+                return service_path
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Flags(self) -> "as":  # type: ignore[name-defined]
+                return ["notify"]
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Value(self) -> "ay":  # type: ignore[name-defined]
+                return self._value
+
+            @method()
+            def StartNotify(self):
+                session.set_notify_subscribed(True)
+
+            @method()
+            def StopNotify(self):
+                session.set_notify_subscribed(False)
+
+            def send_notify(self, payload: bytes) -> None:
+                self._value = payload
+                self.emit_properties_changed({"Value": payload})
+
+        class CommandResultWriteChar(ServiceInterface):
+            def __init__(self) -> None:
+                super().__init__("org.bluez.GattCharacteristic1")
+
+            @dbus_property(access=PropertyAccess.READ)
+            def UUID(self) -> "s":  # type: ignore[name-defined]
+                return CHAR_COMMAND_RESULT_WRITE_UUID
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Service(self) -> "o":  # type: ignore[name-defined]
+                return service_path
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Flags(self) -> "as":  # type: ignore[name-defined]
+                return ["write", "write-without-response"]
+
+            @method()
+            async def WriteValue(self, value: "ay", options: "a{sv}"):  # type: ignore[name-defined]
+                offset = options.get("offset").value if "offset" in options else 0
+                if offset != 0:
+                    raise DBusError("org.bluez.Error.InvalidOffset", "Offset not supported")
+                dev_path = options.get("device").value if "device" in options else None
+                mtu = options.get("mtu").value if "mtu" in options else None
+                ok, err = await session.handle_command_result_write(
+                    bytes(value), device_path=dev_path, mtu=mtu
+                )
+                if not ok:
+                    if err and "Unauthorized" in err:
+                        raise DBusError("org.bluez.Error.NotAuthorized", err)
+                    raise DBusError("org.bluez.Error.Failed", err or "Write failed")
+
+        class DeviceInfoReadChar(ServiceInterface):
+            def __init__(self) -> None:
+                super().__init__("org.bluez.GattCharacteristic1")
+
+            @dbus_property(access=PropertyAccess.READ)
+            def UUID(self) -> "s":  # type: ignore[name-defined]
+                return CHAR_DEVICE_INFO_READ_UUID
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Service(self) -> "o":  # type: ignore[name-defined]
+                return service_path
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Flags(self) -> "as":  # type: ignore[name-defined]
+                return ["read"]
+
+            @method()
+            def ReadValue(self, options: "a{sv}") -> "ay":  # type: ignore[name-defined]
+                offset = options.get("offset").value if "offset" in options else 0
+                data = session.read_device_info_bytes()
+                if offset < 0 or offset > len(data):
+                    raise DBusError("org.bluez.Error.InvalidOffset", "Invalid offset")
+                return data[offset:]
+
+        class ObjectManager(ServiceInterface):
+            def __init__(self, managed: dict[str, dict[str, dict[str, Any]]]) -> None:
+                super().__init__("org.freedesktop.DBus.ObjectManager")
+                self._managed = managed
+
+            @method()
+            def GetManagedObjects(self) -> "a{oa{sa{sv}}}":  # type: ignore[name-defined]
+                return self._managed
+
+        class Advertisement(ServiceInterface):
+            def __init__(self) -> None:
+                super().__init__("org.bluez.LEAdvertisement1")
+
+            @dbus_property(access=PropertyAccess.READ)
+            def Type(self) -> "s":  # type: ignore[name-defined]
+                return "peripheral"
+
+            @dbus_property(access=PropertyAccess.READ)
+            def ServiceUUIDs(self) -> "as":  # type: ignore[name-defined]
+                return [SERVICE_UUID]
+
+            @dbus_property(access=PropertyAccess.READ)
+            def LocalName(self) -> "s":  # type: ignore[name-defined]
+                return local_name
+
+            @method()
+            def Release(self):
+                session.advertising_registered = False
+                logger.info("BlueZ released LEAdvertisement1 %s", adv_path)
+
+        svc = GattService()
+        c0 = TelemetryWriteChar()
+        c1 = CommandNotifyChar()
+        c2 = CommandResultWriteChar()
+        c3 = DeviceInfoReadChar()
+        self._cmd_char_iface = c1
+
+        managed = {
+            service_path: {
+                "org.bluez.GattService1": {
+                    "UUID": Variant("s", SERVICE_UUID),
+                    "Primary": Variant("b", True),
+                }
+            },
+            f"{service_path}/char0": {
+                "org.bluez.GattCharacteristic1": {
+                    "UUID": Variant("s", CHAR_TELEMETRY_WRITE_UUID),
+                    "Service": Variant("o", service_path),
+                    "Flags": Variant("as", ["write", "write-without-response"]),
+                }
+            },
+            f"{service_path}/char1": {
+                "org.bluez.GattCharacteristic1": {
+                    "UUID": Variant("s", CHAR_COMMAND_NOTIFY_UUID),
+                    "Service": Variant("o", service_path),
+                    "Flags": Variant("as", ["notify"]),
+                }
+            },
+            f"{service_path}/char2": {
+                "org.bluez.GattCharacteristic1": {
+                    "UUID": Variant("s", CHAR_COMMAND_RESULT_WRITE_UUID),
+                    "Service": Variant("o", service_path),
+                    "Flags": Variant("as", ["write", "write-without-response"]),
+                }
+            },
+            f"{service_path}/char3": {
+                "org.bluez.GattCharacteristic1": {
+                    "UUID": Variant("s", CHAR_DEVICE_INFO_READ_UUID),
+                    "Service": Variant("o", service_path),
+                    "Flags": Variant("as", ["read"]),
+                }
+            },
+        }
+
+        om = ObjectManager(managed)
+        adv = Advertisement()
+
+        self._bus.export(self.APP_PATH, om)
+        self._bus.export(service_path, svc)
+        self._bus.export(f"{service_path}/char0", c0)
+        self._bus.export(f"{service_path}/char1", c1)
+        self._bus.export(f"{service_path}/char2", c2)
+        self._bus.export(f"{service_path}/char3", c3)
+        self._bus.export(adv_path, adv)
+
+        # Verify GattManager1 & LEAdvertisingManager1 on adapter and register with bounded retries
+        intro = await self._bus.introspect("org.bluez", self._adapter_path)
+        proxy = self._bus.get_object("org.bluez", self._adapter_path, intro)
+        gatt_mgr = proxy.get_interface("org.bluez.GattManager1")
+        adv_mgr = proxy.get_interface("org.bluez.LEAdvertisingManager1")
+        session.adapter_available = True
+
+        for attempt in range(1, self.config.register_retries + 1):
+            try:
+                await gatt_mgr.call_register_application(self.APP_PATH, {})
+                session.gatt_registered = True
+                await adv_mgr.call_register_advertisement(adv_path, {})
+                session.advertising_registered = True
+                self._started = True
+                logger.info(
+                    "BlueZ BLE GATT server & advertisement registered on %s (name=%s)",
+                    self.config.adapter,
+                    local_name,
+                )
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "BlueZ registration attempt %d/%d failed: %s",
+                    attempt,
+                    self.config.register_retries,
+                    exc,
+                )
+                await asyncio.sleep(self.config.register_retry_delay_s)
+
+        await self.stop()
+        return False
+
+    async def stop(self) -> None:
+        if self._bus is not None:
+            try:
+                intro = await self._bus.introspect("org.bluez", self._adapter_path)
+                proxy = self._bus.get_object("org.bluez", self._adapter_path, intro)
+                if self.session.advertising_registered:
+                    adv_mgr = proxy.get_interface("org.bluez.LEAdvertisingManager1")
+                    await adv_mgr.call_unregister_advertisement(self.ADV_PATH)
+                if self.session.gatt_registered:
+                    gatt_mgr = proxy.get_interface("org.bluez.GattManager1")
+                    await gatt_mgr.call_unregister_application(self.APP_PATH)
+            except Exception:
+                pass
+            try:
+                self._bus.disconnect()
+            except Exception:
+                pass
+            self._bus = None
+
+        self.session.gatt_registered = False
+        self.session.advertising_registered = False
+        self._started = False
+        await self.session.handle_disconnect()

@@ -1,0 +1,2 @@
+# Raspberry Pi / Linux BlueZ D-Bus BLE GATT server dependencies (not required on Windows dev)
+dbus-next>=0.2.3
