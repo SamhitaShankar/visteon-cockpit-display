@@ -32,6 +32,67 @@ from .state_manager import CockpitStateManager
 logger = logging.getLogger("visteon.ble")
 
 
+DEFAULT_GATT_BASE_HANDLE = 0x0040
+
+
+@dataclass(frozen=True)
+class GattHandleLayout:
+    """Deterministic BlueZ GATT handle layout accounting for decls, values, and CCCD."""
+
+    service_handle: int
+    telemetry_handle: int
+    command_notify_handle: int
+    command_result_handle: int
+    device_info_handle: int
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "service": self.service_handle,
+            "telemetry": self.telemetry_handle,
+            "command_notify": self.command_notify_handle,
+            "command_result": self.command_result_handle,
+            "device_info": self.device_info_handle,
+        }
+
+
+def allocate_gatt_handles(base_handle: int = DEFAULT_GATT_BASE_HANDLE) -> GattHandleLayout:
+    """Allocate non-overlapping uint16 ATT handles for Visteon GATT service and chars.
+
+    Layout from base_handle:
+      +0: GattService1 declaration (1 handle)
+      +1: TelemetryWriteChar declaration (+2 value)
+      +3: CommandNotifyChar declaration (+4 value, +5 BlueZ-managed CCCD 0x2902)
+      +6: CommandResultWriteChar declaration (+7 value)
+      +8: DeviceInfoReadChar declaration (+9 value)
+    """
+    if not (0x0001 <= base_handle <= 0xFFFF - 9):
+        raise ValueError(
+            f"GATT base_handle 0x{base_handle:04x} out of valid range 0x0001..0x{0xFFFF - 9:04x}"
+        )
+    layout = GattHandleLayout(
+        service_handle=base_handle,
+        telemetry_handle=base_handle + 1,
+        command_notify_handle=base_handle + 3,
+        command_result_handle=base_handle + 6,
+        device_info_handle=base_handle + 8,
+    )
+    occupied = [
+        base_handle,
+        base_handle + 1,
+        base_handle + 2,
+        base_handle + 3,
+        base_handle + 4,
+        base_handle + 5,
+        base_handle + 6,
+        base_handle + 7,
+        base_handle + 8,
+        base_handle + 9,
+    ]
+    if len(set(occupied)) != 10 or max(occupied) > 0xFFFF:
+        raise ValueError("GATT handle collision detected")
+    return layout
+
+
 @dataclass
 class BleConfig:
     enabled: bool = False
@@ -39,6 +100,7 @@ class BleConfig:
     local_name: str = "Visteon-Pi"
     auth_policy: str = "open_lab"  # "paired_or_allowlist" | "allowlist" | "open_lab"
     allowed_devices: set[str] = field(default_factory=set)
+    gatt_base_handle: int = DEFAULT_GATT_BASE_HANDLE
     command_timeout_s: float = 5.0
     notify_pace_s: float = 0.015
     register_retries: int = 3
@@ -56,12 +118,21 @@ class BleConfig:
             if item.strip()
         }
         local_name = os.getenv("VISTEON_BLE_LOCAL_NAME", "Visteon-Pi").strip() or "Visteon-Pi"
+        raw_base = os.getenv("VISTEON_BLE_GATT_BASE_HANDLE", "").strip()
+        base_handle = DEFAULT_GATT_BASE_HANDLE
+        if raw_base:
+            try:
+                base_handle = int(raw_base, 0)
+            except ValueError:
+                logger.warning("Invalid VISTEON_BLE_GATT_BASE_HANDLE=%r; using 0x%04x", raw_base, DEFAULT_GATT_BASE_HANDLE)
+                base_handle = DEFAULT_GATT_BASE_HANDLE
         return cls(
             enabled=enabled,
             adapter=os.getenv("VISTEON_BLE_ADAPTER", "hci0").strip() or "hci0",
             local_name=local_name[:20],
             auth_policy=os.getenv("VISTEON_BLE_AUTH_POLICY", "open_lab").strip().lower(),
             allowed_devices=allowed,
+            gatt_base_handle=base_handle,
         )
 
 
@@ -658,7 +729,113 @@ class BluezBleTransport:
         self._adapter_path = f"/org/bluez/{config.adapter}"
         self._cmd_char_iface: Any = None
         self._started = False
+        self.handle_layout: GattHandleLayout = allocate_gatt_handles(config.gatt_base_handle)
+        self.assigned_handles: dict[str, int] = {}
+        self.last_gatt_error: str | None = None
         self.authorizer = BluezDeviceAuthorizer(config=config, bus_getter=lambda: self._bus)
+
+    @classmethod
+    def build_managed_objects_spec(
+        cls, layout: GattHandleLayout
+    ) -> dict[str, dict[str, dict[str, tuple[str, Any]]]]:
+        """Pure-Python specification of ObjectManager paths, interfaces, and typed properties."""
+        service_path = cls.SERVICE_PATH
+        return {
+            service_path: {
+                "org.bluez.GattService1": {
+                    "UUID": ("s", SERVICE_UUID),
+                    "Primary": ("b", True),
+                    "Handle": ("q", layout.service_handle),
+                }
+            },
+            f"{service_path}/char0": {
+                "org.bluez.GattCharacteristic1": {
+                    "UUID": ("s", CHAR_TELEMETRY_WRITE_UUID),
+                    "Service": ("o", service_path),
+                    "Flags": ("as", ["write", "write-without-response"]),
+                    "Handle": ("q", layout.telemetry_handle),
+                }
+            },
+            f"{service_path}/char1": {
+                "org.bluez.GattCharacteristic1": {
+                    "UUID": ("s", CHAR_COMMAND_NOTIFY_UUID),
+                    "Service": ("o", service_path),
+                    "Flags": ("as", ["notify"]),
+                    "Notifying": ("b", False),
+                    "Handle": ("q", layout.command_notify_handle),
+                }
+            },
+            f"{service_path}/char2": {
+                "org.bluez.GattCharacteristic1": {
+                    "UUID": ("s", CHAR_COMMAND_RESULT_WRITE_UUID),
+                    "Service": ("o", service_path),
+                    "Flags": ("as", ["write", "write-without-response"]),
+                    "Handle": ("q", layout.command_result_handle),
+                }
+            },
+            f"{service_path}/char3": {
+                "org.bluez.GattCharacteristic1": {
+                    "UUID": ("s", CHAR_DEVICE_INFO_READ_UUID),
+                    "Service": ("o", service_path),
+                    "Flags": ("as", ["read"]),
+                    "Handle": ("q", layout.device_info_handle),
+                }
+            },
+        }
+
+    async def register_application_and_advertisement(
+        self, gatt_mgr: Any, adv_mgr: Any
+    ) -> bool:
+        """Register GATT application first; only advertise after GATT registration succeeds."""
+        self.last_gatt_error = None
+        for attempt in range(1, self.config.register_retries + 1):
+            try:
+                await gatt_mgr.call_register_application(self.APP_PATH, {})
+                self.session.gatt_registered = True
+            except Exception as exc:
+                self.session.gatt_registered = False
+                self.last_gatt_error = f"GattManager1.RegisterApplication failed: {exc}"
+                logger.warning(
+                    "BlueZ GATT registration attempt %d/%d failed (base_handle=0x%04x): %s",
+                    attempt,
+                    self.config.register_retries,
+                    self.handle_layout.service_handle,
+                    exc,
+                )
+                if attempt < self.config.register_retries:
+                    await asyncio.sleep(self.config.register_retry_delay_s)
+                continue
+
+            try:
+                await adv_mgr.call_register_advertisement(self.ADV_PATH, {})
+                self.session.advertising_registered = True
+                self._started = True
+                logger.info(
+                    "BlueZ BLE GATT server & advertisement registered on %s (name=%s, requested_handles=%s, assigned_handles=%s)",
+                    self.config.adapter,
+                    self.config.local_name,
+                    {k: f"0x{v:04x}" for k, v in self.handle_layout.as_dict().items()},
+                    {k: f"0x{v:04x}" for k, v in self.assigned_handles.items()},
+                )
+                return True
+            except Exception as exc:
+                self.session.advertising_registered = False
+                self.last_gatt_error = f"LEAdvertisingManager1.RegisterAdvertisement failed: {exc}"
+                logger.warning(
+                    "BlueZ advertisement registration attempt %d/%d failed: %s",
+                    attempt,
+                    self.config.register_retries,
+                    exc,
+                )
+                try:
+                    await gatt_mgr.call_unregister_application(self.APP_PATH)
+                except Exception:
+                    pass
+                self.session.gatt_registered = False
+                if attempt < self.config.register_retries:
+                    await asyncio.sleep(self.config.register_retry_delay_s)
+
+        return False
 
     async def authorize_and_handle_telemetry_write(
         self, packet: bytes, options: dict[str, Any]
@@ -733,9 +910,13 @@ class BluezBleTransport:
         adv_path = self.ADV_PATH
         local_name = self.config.local_name
 
+        layout = self.handle_layout
+        self.assigned_handles = dict(layout.as_dict())
+
         class GattService(ServiceInterface):
             def __init__(self) -> None:
                 super().__init__("org.bluez.GattService1")
+                self._handle = layout.service_handle
 
             @dbus_property(access=PropertyAccess.READ)
             def UUID(self) -> "s":  # type: ignore[name-defined]
@@ -745,9 +926,19 @@ class BluezBleTransport:
             def Primary(self) -> "b":  # type: ignore[name-defined]
                 return True
 
+            @dbus_property(access=PropertyAccess.READWRITE)
+            def Handle(self) -> "q":  # type: ignore[name-defined]
+                return self._handle
+
+            @Handle.setter
+            def Handle(self, value: "q") -> None:  # type: ignore[name-defined]
+                self._handle = int(value)
+                transport_self.assigned_handles["service"] = self._handle
+
         class TelemetryWriteChar(ServiceInterface):
             def __init__(self) -> None:
                 super().__init__("org.bluez.GattCharacteristic1")
+                self._handle = layout.telemetry_handle
 
             @dbus_property(access=PropertyAccess.READ)
             def UUID(self) -> "s":  # type: ignore[name-defined]
@@ -761,24 +952,40 @@ class BluezBleTransport:
             def Flags(self) -> "as":  # type: ignore[name-defined]
                 return ["write", "write-without-response"]
 
+            @dbus_property(access=PropertyAccess.READWRITE)
+            def Handle(self) -> "q":  # type: ignore[name-defined]
+                return self._handle
+
+            @Handle.setter
+            def Handle(self, value: "q") -> None:  # type: ignore[name-defined]
+                self._handle = int(value)
+                transport_self.assigned_handles["telemetry"] = self._handle
+
             @method()
             async def WriteValue(self, value: "ay", options: "a{sv}"):  # type: ignore[name-defined]
-                offset = _unwrap_dbus_variant(options.get("offset"), 0)
-                if offset != 0:
-                    raise DBusError("org.bluez.Error.InvalidOffset", "Offset not supported")
-                ok, err = await transport_self.authorize_and_handle_telemetry_write(
-                    bytes(value), options
-                )
-                if not ok:
-                    if err and "Unauthorized" in err:
-                        raise DBusError("org.bluez.Error.NotAuthorized", err)
-                    raise DBusError("org.bluez.Error.Failed", err or "Write failed")
+                try:
+                    offset = _unwrap_dbus_variant(options.get("offset"), 0)
+                    if offset != 0:
+                        raise DBusError("org.bluez.Error.InvalidOffset", "Offset not supported")
+                    ok, err = await transport_self.authorize_and_handle_telemetry_write(
+                        bytes(value), options
+                    )
+                    if not ok:
+                        if err and "Unauthorized" in err:
+                            raise DBusError("org.bluez.Error.NotAuthorized", err)
+                        raise DBusError("org.bluez.Error.Failed", err or "Write failed")
+                except DBusError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Unexpected telemetry WriteValue error: %s", type(exc).__name__)
+                    raise DBusError("org.bluez.Error.Failed", "Telemetry write failed")
 
         class CommandNotifyChar(ServiceInterface):
             def __init__(self) -> None:
                 super().__init__("org.bluez.GattCharacteristic1")
                 self._value: bytes = b""
                 self._notifying: bool = False
+                self._handle = layout.command_notify_handle
 
             @dbus_property(access=PropertyAccess.READ)
             def UUID(self) -> "s":  # type: ignore[name-defined]
@@ -791,6 +998,15 @@ class BluezBleTransport:
             @dbus_property(access=PropertyAccess.READ)
             def Flags(self) -> "as":  # type: ignore[name-defined]
                 return ["notify"]
+
+            @dbus_property(access=PropertyAccess.READWRITE)
+            def Handle(self) -> "q":  # type: ignore[name-defined]
+                return self._handle
+
+            @Handle.setter
+            def Handle(self, value: "q") -> None:  # type: ignore[name-defined]
+                self._handle = int(value)
+                transport_self.assigned_handles["command_notify"] = self._handle
 
             @dbus_property(access=PropertyAccess.READ)
             def Notifying(self) -> "b":  # type: ignore[name-defined]
@@ -822,6 +1038,7 @@ class BluezBleTransport:
         class CommandResultWriteChar(ServiceInterface):
             def __init__(self) -> None:
                 super().__init__("org.bluez.GattCharacteristic1")
+                self._handle = layout.command_result_handle
 
             @dbus_property(access=PropertyAccess.READ)
             def UUID(self) -> "s":  # type: ignore[name-defined]
@@ -835,22 +1052,38 @@ class BluezBleTransport:
             def Flags(self) -> "as":  # type: ignore[name-defined]
                 return ["write", "write-without-response"]
 
+            @dbus_property(access=PropertyAccess.READWRITE)
+            def Handle(self) -> "q":  # type: ignore[name-defined]
+                return self._handle
+
+            @Handle.setter
+            def Handle(self, value: "q") -> None:  # type: ignore[name-defined]
+                self._handle = int(value)
+                transport_self.assigned_handles["command_result"] = self._handle
+
             @method()
             async def WriteValue(self, value: "ay", options: "a{sv}"):  # type: ignore[name-defined]
-                offset = _unwrap_dbus_variant(options.get("offset"), 0)
-                if offset != 0:
-                    raise DBusError("org.bluez.Error.InvalidOffset", "Offset not supported")
-                ok, err = await transport_self.authorize_and_handle_command_result_write(
-                    bytes(value), options
-                )
-                if not ok:
-                    if err and "Unauthorized" in err:
-                        raise DBusError("org.bluez.Error.NotAuthorized", err)
-                    raise DBusError("org.bluez.Error.Failed", err or "Write failed")
+                try:
+                    offset = _unwrap_dbus_variant(options.get("offset"), 0)
+                    if offset != 0:
+                        raise DBusError("org.bluez.Error.InvalidOffset", "Offset not supported")
+                    ok, err = await transport_self.authorize_and_handle_command_result_write(
+                        bytes(value), options
+                    )
+                    if not ok:
+                        if err and "Unauthorized" in err:
+                            raise DBusError("org.bluez.Error.NotAuthorized", err)
+                        raise DBusError("org.bluez.Error.Failed", err or "Write failed")
+                except DBusError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Unexpected cmd_res WriteValue error: %s", type(exc).__name__)
+                    raise DBusError("org.bluez.Error.Failed", "Command result write failed")
 
         class DeviceInfoReadChar(ServiceInterface):
             def __init__(self) -> None:
                 super().__init__("org.bluez.GattCharacteristic1")
+                self._handle = layout.device_info_handle
 
             @dbus_property(access=PropertyAccess.READ)
             def UUID(self) -> "s":  # type: ignore[name-defined]
@@ -863,6 +1096,15 @@ class BluezBleTransport:
             @dbus_property(access=PropertyAccess.READ)
             def Flags(self) -> "as":  # type: ignore[name-defined]
                 return ["read"]
+
+            @dbus_property(access=PropertyAccess.READWRITE)
+            def Handle(self) -> "q":  # type: ignore[name-defined]
+                return self._handle
+
+            @Handle.setter
+            def Handle(self, value: "q") -> None:  # type: ignore[name-defined]
+                self._handle = int(value)
+                transport_self.assigned_handles["device_info"] = self._handle
 
             @method()
             def ReadValue(self, options: "a{sv}") -> "ay":  # type: ignore[name-defined]
@@ -909,42 +1151,16 @@ class BluezBleTransport:
         c3 = DeviceInfoReadChar()
         self._cmd_char_iface = c1
 
+        spec = self.build_managed_objects_spec(layout)
         managed = {
-            service_path: {
-                "org.bluez.GattService1": {
-                    "UUID": Variant("s", SERVICE_UUID),
-                    "Primary": Variant("b", True),
+            obj_path: {
+                iface_name: {
+                    prop_name: Variant(sig, val)
+                    for prop_name, (sig, val) in props.items()
                 }
-            },
-            f"{service_path}/char0": {
-                "org.bluez.GattCharacteristic1": {
-                    "UUID": Variant("s", CHAR_TELEMETRY_WRITE_UUID),
-                    "Service": Variant("o", service_path),
-                    "Flags": Variant("as", ["write", "write-without-response"]),
-                }
-            },
-            f"{service_path}/char1": {
-                "org.bluez.GattCharacteristic1": {
-                    "UUID": Variant("s", CHAR_COMMAND_NOTIFY_UUID),
-                    "Service": Variant("o", service_path),
-                    "Flags": Variant("as", ["notify"]),
-                    "Notifying": Variant("b", False),
-                }
-            },
-            f"{service_path}/char2": {
-                "org.bluez.GattCharacteristic1": {
-                    "UUID": Variant("s", CHAR_COMMAND_RESULT_WRITE_UUID),
-                    "Service": Variant("o", service_path),
-                    "Flags": Variant("as", ["write", "write-without-response"]),
-                }
-            },
-            f"{service_path}/char3": {
-                "org.bluez.GattCharacteristic1": {
-                    "UUID": Variant("s", CHAR_DEVICE_INFO_READ_UUID),
-                    "Service": Variant("o", service_path),
-                    "Flags": Variant("as", ["read"]),
-                }
-            },
+                for iface_name, props in ifaces.items()
+            }
+            for obj_path, ifaces in spec.items()
         }
 
         om = ObjectManager(managed)
@@ -1022,27 +1238,8 @@ class BluezBleTransport:
 
         self._bus.add_message_handler(_on_dbus_message)
 
-        for attempt in range(1, self.config.register_retries + 1):
-            try:
-                await gatt_mgr.call_register_application(self.APP_PATH, {})
-                session.gatt_registered = True
-                await adv_mgr.call_register_advertisement(adv_path, {})
-                session.advertising_registered = True
-                self._started = True
-                logger.info(
-                    "BlueZ BLE GATT server & advertisement registered on %s (name=%s)",
-                    self.config.adapter,
-                    local_name,
-                )
-                return True
-            except Exception as exc:
-                logger.warning(
-                    "BlueZ registration attempt %d/%d failed: %s",
-                    attempt,
-                    self.config.register_retries,
-                    exc,
-                )
-                await asyncio.sleep(self.config.register_retry_delay_s)
+        if await self.register_application_and_advertisement(gatt_mgr, adv_mgr):
+            return True
 
         await self.stop()
         return False

@@ -274,3 +274,158 @@ def test_unauthorized_notify_gating_invalidation_and_rate_limited_logging(caplog
         assert not ok_after
 
     asyncio.run(_run())
+
+
+def test_deterministic_gatt_handle_allocation_and_collision_guards() -> None:
+    from app.ble_gatt_server import DEFAULT_GATT_BASE_HANDLE, allocate_gatt_handles
+
+    layout = allocate_gatt_handles(DEFAULT_GATT_BASE_HANDLE)
+    assert layout.service_handle == 0x0040
+    assert layout.telemetry_handle == 0x0041
+    assert layout.command_notify_handle == 0x0043
+    # +3 decl, +4 value, +5 BlueZ-managed CCCD -> next char starts at +6
+    assert layout.command_result_handle == 0x0046
+    assert layout.device_info_handle == 0x0048
+
+    # Out-of-bounds base handles must raise ValueError
+    for bad_base in (0x0000, 0xFFF8, 0x10000):
+        try:
+            allocate_gatt_handles(bad_base)
+            assert False, f"Expected ValueError for base=0x{bad_base:x}"
+        except ValueError:
+            pass
+
+
+def test_object_manager_spec_consistent_with_handles_and_uuids() -> None:
+    from app.ble_gatt_server import allocate_gatt_handles
+    from app.ble_protocol import (
+        CHAR_COMMAND_NOTIFY_UUID,
+        CHAR_COMMAND_RESULT_WRITE_UUID,
+        CHAR_DEVICE_INFO_READ_UUID,
+        CHAR_TELEMETRY_WRITE_UUID,
+        SERVICE_UUID,
+    )
+
+    layout = allocate_gatt_handles(0x0050)
+    spec = BluezBleTransport.build_managed_objects_spec(layout)
+
+    svc_props = spec[BluezBleTransport.SERVICE_PATH]["org.bluez.GattService1"]
+    assert svc_props["UUID"] == ("s", SERVICE_UUID)
+    assert svc_props["Handle"] == ("q", 0x0050)
+
+    c0 = spec[f"{BluezBleTransport.SERVICE_PATH}/char0"]["org.bluez.GattCharacteristic1"]
+    assert c0["UUID"] == ("s", CHAR_TELEMETRY_WRITE_UUID)
+    assert c0["Handle"] == ("q", 0x0051)
+
+    c1 = spec[f"{BluezBleTransport.SERVICE_PATH}/char1"]["org.bluez.GattCharacteristic1"]
+    assert c1["UUID"] == ("s", CHAR_COMMAND_NOTIFY_UUID)
+    assert c1["Notifying"] == ("b", False)
+    assert c1["Handle"] == ("q", 0x0053)
+
+    c2 = spec[f"{BluezBleTransport.SERVICE_PATH}/char2"]["org.bluez.GattCharacteristic1"]
+    assert c2["UUID"] == ("s", CHAR_COMMAND_RESULT_WRITE_UUID)
+    assert c2["Handle"] == ("q", 0x0056)
+
+    c3 = spec[f"{BluezBleTransport.SERVICE_PATH}/char3"]["org.bluez.GattCharacteristic1"]
+    assert c3["UUID"] == ("s", CHAR_DEVICE_INFO_READ_UUID)
+    assert c3["Handle"] == ("q", 0x0058)
+
+
+def test_gatt_registration_failure_prevents_advertising_and_cleans_up() -> None:
+    class _FailingGattMgr:
+        async def call_register_application(self, _app_path: str, _opts: dict) -> None:
+            raise RuntimeError("InvalidArguments: Handle conflict")
+
+        async def call_unregister_application(self, _app_path: str) -> None:
+            pass
+
+    class _SpyAdvMgr:
+        def __init__(self, should_fail: bool = False) -> None:
+            self.register_calls = 0
+            self.should_fail = should_fail
+
+        async def call_register_advertisement(self, _adv_path: str, _opts: dict) -> None:
+            self.register_calls += 1
+            if self.should_fail:
+                raise RuntimeError("Failed to register adv")
+
+    class _OkGattMgr:
+        def __init__(self) -> None:
+            self.unregistered = False
+
+        async def call_register_application(self, _app_path: str, _opts: dict) -> None:
+            pass
+
+        async def call_unregister_application(self, _app_path: str) -> None:
+            self.unregistered = True
+
+    async def _run() -> None:
+        mgr = CockpitStateManager(source_mode="live")
+
+        async def on_patch(p: CockpitStatePatch) -> None:
+            mgr.apply_patch(p)
+
+        cfg = BleConfig(enabled=True, register_retries=2, register_retry_delay_s=0.0)
+        transport = BluezBleTransport(mgr, cfg, on_patch=on_patch)
+
+        # 1. GATT registration fails -> advertising MUST NOT be called
+        adv_spy = _SpyAdvMgr()
+        ok = await transport.register_application_and_advertisement(_FailingGattMgr(), adv_spy)
+        assert ok is False
+        assert adv_spy.register_calls == 0
+        assert transport.session.gatt_registered is False
+        assert transport.session.advertising_registered is False
+        assert transport.last_gatt_error is not None and "RegisterApplication" in transport.last_gatt_error
+
+        # 2. GATT succeeds, advertising fails -> GATT application is unregistered cleanly
+        ok_gatt = _OkGattMgr()
+        failing_adv = _SpyAdvMgr(should_fail=True)
+        ok2 = await transport.register_application_and_advertisement(ok_gatt, failing_adv)
+        assert ok2 is False
+        assert ok_gatt.unregistered is True
+        assert transport.session.gatt_registered is False
+        assert transport.session.advertising_registered is False
+
+    asyncio.run(_run())
+
+
+def test_repeated_stop_and_reregister_resets_flags_and_preserves_handle_layout() -> None:
+    class _CycleGattMgr:
+        async def call_register_application(self, _app_path: str, _opts: dict) -> None:
+            pass
+
+        async def call_unregister_application(self, _app_path: str) -> None:
+            pass
+
+    class _CycleAdvMgr:
+        async def call_register_advertisement(self, _adv_path: str, _opts: dict) -> None:
+            pass
+
+        async def call_unregister_advertisement(self, _adv_path: str) -> None:
+            pass
+
+    async def _run() -> None:
+        mgr = CockpitStateManager(source_mode="live")
+
+        async def on_patch(p: CockpitStatePatch) -> None:
+            mgr.apply_patch(p)
+
+        cfg = BleConfig(enabled=True, register_retries=1, register_retry_delay_s=0.0)
+        transport = BluezBleTransport(mgr, cfg, on_patch=on_patch)
+
+        assert await transport.register_application_and_advertisement(_CycleGattMgr(), _CycleAdvMgr()) is True
+        assert transport.session.gatt_registered is True
+        assert transport.session.advertising_registered is True
+        assert transport._started is True
+
+        await transport.stop()
+        assert transport.session.gatt_registered is False
+        assert transport.session.advertising_registered is False
+        assert transport._started is False
+
+        # Re-registering preserves exact deterministic handle layout
+        assert await transport.register_application_and_advertisement(_CycleGattMgr(), _CycleAdvMgr()) is True
+        assert transport.handle_layout.service_handle == 0x0040
+        assert transport.handle_layout.command_notify_handle == 0x0043
+
+    asyncio.run(_run())
