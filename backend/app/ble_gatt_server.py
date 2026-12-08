@@ -65,6 +65,174 @@ class BleConfig:
         )
 
 
+def _unwrap_dbus_variant(val: Any, default: Any = None) -> Any:
+    if val is None:
+        return default
+    return getattr(val, "value", val)
+
+
+@dataclass(frozen=True)
+class DeviceAuthSnapshot:
+    paired: bool
+    bonded: bool
+    trusted: bool
+    blocked: bool
+    address: str | None
+    address_type: str | None
+    fetched_monotonic: float
+
+
+class BluezDeviceAuthorizer:
+    """Resolves and caches authoritative org.bluez.Device1 properties over D-Bus."""
+
+    def __init__(
+        self,
+        config: BleConfig,
+        bus_getter: Callable[[], Any],
+        cache_ttl_s: float = 10.0,
+        log_interval_s: float = 10.0,
+    ) -> None:
+        self.config = config
+        self._bus_getter = bus_getter
+        self._cache_ttl_s = cache_ttl_s
+        self._log_interval_s = log_interval_s
+        self._cache: dict[str, DeviceAuthSnapshot] = {}
+        self._last_log_monotonic: dict[tuple[str | None, bool, str | None], float] = {}
+
+    def invalidate(self, device_path: str | None = None) -> None:
+        if device_path is None:
+            self._cache.clear()
+        else:
+            self._cache.pop(device_path, None)
+
+    def _log_decision(
+        self,
+        device_path: str | None,
+        authorized: bool,
+        reason: str | None,
+        snapshot: DeviceAuthSnapshot | None = None,
+    ) -> None:
+        now = time.monotonic()
+        key = (device_path, authorized, reason)
+        prev = self._last_log_monotonic.get(key)
+        if prev is not None and (now - prev) < self._log_interval_s:
+            return
+        self._last_log_monotonic[key] = now
+        if len(self._last_log_monotonic) > 128:
+            self._last_log_monotonic.clear()
+        if authorized:
+            logger.info(
+                "BLE device authorized (policy=%s, path=%s, paired=%s, bonded=%s, trusted=%s, addr_type=%s)",
+                self.config.auth_policy,
+                device_path,
+                snapshot.paired if snapshot else None,
+                snapshot.bonded if snapshot else None,
+                snapshot.trusted if snapshot else None,
+                snapshot.address_type if snapshot else None,
+            )
+        else:
+            logger.warning(
+                "BLE device rejected (policy=%s, path=%s, reason=%s, blocked=%s)",
+                self.config.auth_policy,
+                device_path,
+                reason,
+                snapshot.blocked if snapshot else None,
+            )
+
+    async def _fetch_device_snapshot(self, device_path: str) -> DeviceAuthSnapshot | None:
+        now = time.monotonic()
+        cached = self._cache.get(device_path)
+        if cached is not None and (now - cached.fetched_monotonic) < self._cache_ttl_s:
+            return cached
+
+        bus = self._bus_getter()
+        if bus is None:
+            return None
+
+        try:
+            intro = await bus.introspect("org.bluez", device_path)
+            proxy = bus.get_proxy_object("org.bluez", device_path, intro)
+            props_iface = proxy.get_interface("org.freedesktop.DBus.Properties")
+            raw_props = await props_iface.call_get_all("org.bluez.Device1")
+        except Exception as exc:
+            self._log_decision(device_path, False, f"dbus_lookup_failed:{type(exc).__name__}")
+            return None
+
+        if not isinstance(raw_props, dict):
+            return None
+
+        raw_addr = _unwrap_dbus_variant(raw_props.get("Address"), "")
+        addr = str(raw_addr).strip().upper() if raw_addr else None
+        raw_addr_type = _unwrap_dbus_variant(raw_props.get("AddressType"), "")
+        addr_type = str(raw_addr_type).strip().lower() if raw_addr_type else None
+
+        snap = DeviceAuthSnapshot(
+            paired=bool(_unwrap_dbus_variant(raw_props.get("Paired"), False)),
+            bonded=bool(_unwrap_dbus_variant(raw_props.get("Bonded"), False)),
+            trusted=bool(_unwrap_dbus_variant(raw_props.get("Trusted"), False)),
+            blocked=bool(_unwrap_dbus_variant(raw_props.get("Blocked"), False)),
+            address=addr or None,
+            address_type=addr_type or None,
+            fetched_monotonic=now,
+        )
+        self._cache[device_path] = snap
+        return snap
+
+    async def resolve_and_authorize(
+        self, device_path: str | None
+    ) -> tuple[bool, bool, bool, str | None, str | None]:
+        """Return (authorized, paired_or_trusted, blocked, resolved_address, reject_reason)."""
+        policy = self.config.auth_policy
+        if not device_path or not isinstance(device_path, str) or not device_path.startswith("/org/bluez/"):
+            if policy == "open_lab":
+                return (True, False, False, None, None)
+            self._log_decision(device_path, False, "invalid_or_missing_device_path")
+            return (False, False, False, None, "Unauthorized BLE device")
+
+        snap = await self._fetch_device_snapshot(device_path)
+        if snap is not None and snap.blocked:
+            self._log_decision(device_path, False, "device_blocked", snap)
+            return (False, False, True, snap.address, "Unauthorized BLE device (blocked)")
+
+        if policy == "open_lab":
+            addr = snap.address if snap else BleSessionController.extract_address_from_device_path(device_path)
+            self._log_decision(device_path, True, None, snap)
+            return (True, bool(snap and (snap.paired or snap.bonded or snap.trusted)), False, addr, None)
+
+        if snap is None:
+            # Fail closed when Device1 properties cannot be resolved under restrictive policy
+            self._log_decision(device_path, False, "device_properties_unavailable")
+            return (False, False, False, None, "Unauthorized BLE device")
+
+        path_addr = BleSessionController.extract_address_from_device_path(device_path)
+        resolved_addr = snap.address or path_addr
+        paired_or_trusted = snap.paired or snap.bonded or snap.trusted
+
+        allowed_set = self.config.allowed_devices
+        in_allowlist = bool(
+            (resolved_addr and resolved_addr in allowed_set)
+            or (path_addr and path_addr in allowed_set)
+            or (device_path.upper() in allowed_set)
+        )
+
+        if policy == "allowlist":
+            authorized = in_allowlist
+        elif policy == "paired_or_allowlist":
+            authorized = paired_or_trusted or in_allowlist
+        else:
+            authorized = False
+
+        reason = None if authorized else "not_paired_or_allowlisted"
+        self._log_decision(device_path, authorized, reason, snap)
+        return (
+            authorized,
+            paired_or_trusted,
+            snap.blocked,
+            resolved_addr,
+            None if authorized else "Unauthorized BLE device",
+        )
+
+
 @dataclass
 class _PendingBleCommand:
     req_id: str
@@ -126,14 +294,23 @@ class BleSessionController:
         self,
         device_path: str | None,
         paired_or_trusted: bool = False,
+        blocked: bool = False,
+        resolved_address: str | None = None,
     ) -> bool:
-        addr = self.extract_address_from_device_path(device_path)
+        if blocked:
+            return False
         policy = self.config.auth_policy
         if policy == "open_lab":
             return True
+        if not device_path:
+            return False
+        addr = resolved_address.upper() if resolved_address else self.extract_address_from_device_path(device_path)
+        path_addr = self.extract_address_from_device_path(device_path)
         if addr and addr in self.config.allowed_devices:
             return True
-        if device_path and device_path.upper() in self.config.allowed_devices:
+        if path_addr and path_addr in self.config.allowed_devices:
+            return True
+        if device_path.upper() in self.config.allowed_devices:
             return True
         if policy == "paired_or_allowlist" and paired_or_trusted:
             return True
@@ -144,8 +321,15 @@ class BleSessionController:
         device_path: str | None,
         paired_or_trusted: bool = False,
         mtu: int | None = None,
+        blocked: bool = False,
+        resolved_address: str | None = None,
     ) -> tuple[bool, str | None]:
-        if not self.is_device_authorized(device_path, paired_or_trusted):
+        if not self.is_device_authorized(
+            device_path,
+            paired_or_trusted=paired_or_trusted,
+            blocked=blocked,
+            resolved_address=resolved_address,
+        ):
             return (False, "Unauthorized BLE device")
 
         if self.active_device_path is not None and device_path is not None:
@@ -154,7 +338,11 @@ class BleSessionController:
 
         if self.active_device_path is None and device_path is not None:
             self.active_device_path = device_path
-            self.active_device_address = self.extract_address_from_device_path(device_path)
+            self.active_device_address = (
+                resolved_address.upper()
+                if resolved_address
+                else self.extract_address_from_device_path(device_path)
+            )
             self.session_authorized = True
 
         if mtu is not None and mtu >= 23:
@@ -174,8 +362,16 @@ class BleSessionController:
         device_path: str | None = None,
         paired_or_trusted: bool = False,
         mtu: int | None = None,
+        blocked: bool = False,
+        resolved_address: str | None = None,
     ) -> tuple[bool, str | None]:
-        ok, err = self.validate_and_bind_device(device_path, paired_or_trusted, mtu)
+        ok, err = self.validate_and_bind_device(
+            device_path,
+            paired_or_trusted=paired_or_trusted,
+            mtu=mtu,
+            blocked=blocked,
+            resolved_address=resolved_address,
+        )
         if not ok:
             return (False, err)
 
@@ -251,8 +447,16 @@ class BleSessionController:
         device_path: str | None = None,
         paired_or_trusted: bool = False,
         mtu: int | None = None,
+        blocked: bool = False,
+        resolved_address: str | None = None,
     ) -> tuple[bool, str | None]:
-        ok, err = self.validate_and_bind_device(device_path, paired_or_trusted, mtu)
+        ok, err = self.validate_and_bind_device(
+            device_path,
+            paired_or_trusted=paired_or_trusted,
+            mtu=mtu,
+            blocked=blocked,
+            resolved_address=resolved_address,
+        )
         if not ok:
             return (False, err)
 
@@ -454,6 +658,45 @@ class BluezBleTransport:
         self._adapter_path = f"/org/bluez/{config.adapter}"
         self._cmd_char_iface: Any = None
         self._started = False
+        self.authorizer = BluezDeviceAuthorizer(config=config, bus_getter=lambda: self._bus)
+
+    async def authorize_and_handle_telemetry_write(
+        self, packet: bytes, options: dict[str, Any]
+    ) -> tuple[bool, str | None]:
+        dev_path = _unwrap_dbus_variant(options.get("device"))
+        mtu = _unwrap_dbus_variant(options.get("mtu"))
+        auth_ok, paired_or_trusted, blocked, resolved_addr, err = (
+            await self.authorizer.resolve_and_authorize(dev_path)
+        )
+        if not auth_ok:
+            return (False, err or "Unauthorized BLE device")
+        return await self.session.handle_telemetry_write(
+            packet,
+            device_path=dev_path,
+            paired_or_trusted=paired_or_trusted,
+            mtu=mtu,
+            blocked=blocked,
+            resolved_address=resolved_addr,
+        )
+
+    async def authorize_and_handle_command_result_write(
+        self, packet: bytes, options: dict[str, Any]
+    ) -> tuple[bool, str | None]:
+        dev_path = _unwrap_dbus_variant(options.get("device"))
+        mtu = _unwrap_dbus_variant(options.get("mtu"))
+        auth_ok, paired_or_trusted, blocked, resolved_addr, err = (
+            await self.authorizer.resolve_and_authorize(dev_path)
+        )
+        if not auth_ok:
+            return (False, err or "Unauthorized BLE device")
+        return await self.session.handle_command_result_write(
+            packet,
+            device_path=dev_path,
+            paired_or_trusted=paired_or_trusted,
+            mtu=mtu,
+            blocked=blocked,
+            resolved_address=resolved_addr,
+        )
 
     async def _emit_command_notify(self, packet: bytes) -> None:
         if self._cmd_char_iface is None:
@@ -484,6 +727,7 @@ class BluezBleTransport:
             logger.warning("Could not connect to system D-Bus for BlueZ: %s", exc)
             return False
 
+        transport_self = self
         session = self.session
         service_path = self.SERVICE_PATH
         adv_path = self.ADV_PATH
@@ -519,13 +763,11 @@ class BluezBleTransport:
 
             @method()
             async def WriteValue(self, value: "ay", options: "a{sv}"):  # type: ignore[name-defined]
-                offset = options.get("offset").value if "offset" in options else 0
+                offset = _unwrap_dbus_variant(options.get("offset"), 0)
                 if offset != 0:
                     raise DBusError("org.bluez.Error.InvalidOffset", "Offset not supported")
-                dev_path = options.get("device").value if "device" in options else None
-                mtu = options.get("mtu").value if "mtu" in options else None
-                ok, err = await session.handle_telemetry_write(
-                    bytes(value), device_path=dev_path, mtu=mtu
+                ok, err = await transport_self.authorize_and_handle_telemetry_write(
+                    bytes(value), options
                 )
                 if not ok:
                     if err and "Unauthorized" in err:
@@ -560,6 +802,9 @@ class BluezBleTransport:
 
             @method()
             def StartNotify(self):
+                # Note: BlueZ GattCharacteristic1.StartNotify() passes no device argument.
+                # Command dispatch in BleSessionController.send_command() remains gated on
+                # session.session_authorized (set only after an authorized WriteValue).
                 self._notifying = True
                 session.set_notify_subscribed(True)
                 self.emit_properties_changed({"Notifying": True})
@@ -592,13 +837,11 @@ class BluezBleTransport:
 
             @method()
             async def WriteValue(self, value: "ay", options: "a{sv}"):  # type: ignore[name-defined]
-                offset = options.get("offset").value if "offset" in options else 0
+                offset = _unwrap_dbus_variant(options.get("offset"), 0)
                 if offset != 0:
                     raise DBusError("org.bluez.Error.InvalidOffset", "Offset not supported")
-                dev_path = options.get("device").value if "device" in options else None
-                mtu = options.get("mtu").value if "mtu" in options else None
-                ok, err = await session.handle_command_result_write(
-                    bytes(value), device_path=dev_path, mtu=mtu
+                ok, err = await transport_self.authorize_and_handle_command_result_write(
+                    bytes(value), options
                 )
                 if not ok:
                     if err and "Unauthorized" in err:
@@ -685,6 +928,7 @@ class BluezBleTransport:
                     "UUID": Variant("s", CHAR_COMMAND_NOTIFY_UUID),
                     "Service": Variant("o", service_path),
                     "Flags": Variant("as", ["notify"]),
+                    "Notifying": Variant("b", False),
                 }
             },
             f"{service_path}/char2": {
@@ -726,22 +970,51 @@ class BluezBleTransport:
             await self.stop()
             return False
 
-        # Watch BlueZ Device1.Connected property changes for immediate disconnect detection
+        # Watch BlueZ Device1 property changes & InterfacesRemoved for auth invalidation and disconnect
         def _on_dbus_message(msg: Any) -> bool:
             try:
+                member = getattr(msg, "member", None)
+                iface = getattr(msg, "interface", None)
+                path = getattr(msg, "path", None)
+                body = getattr(msg, "body", None)
+
                 if (
-                    getattr(msg, "member", None) == "PropertiesChanged"
-                    and getattr(msg, "interface", None) == "org.freedesktop.DBus.Properties"
-                    and getattr(msg, "path", None) == session.active_device_path
-                    and getattr(msg, "body", None)
-                    and len(msg.body) >= 2
-                    and msg.body[0] == "org.bluez.Device1"
+                    member == "PropertiesChanged"
+                    and iface == "org.freedesktop.DBus.Properties"
+                    and isinstance(body, (list, tuple))
+                    and len(body) >= 2
+                    and body[0] == "org.bluez.Device1"
+                    and isinstance(path, str)
                 ):
-                    changed = msg.body[1]
-                    if isinstance(changed, dict) and "Connected" in changed:
-                        val = changed["Connected"]
-                        connected = getattr(val, "value", val)
-                        if connected is False and session.session_authorized:
+                    self.authorizer.invalidate(path)
+                    changed = body[1]
+                    if isinstance(changed, dict) and path == session.active_device_path and session.session_authorized:
+                        conn_val = _unwrap_dbus_variant(changed.get("Connected"))
+                        blocked_val = _unwrap_dbus_variant(changed.get("Blocked"))
+                        if conn_val is False or blocked_val is True:
+                            asyncio.create_task(session.handle_disconnect())
+                        elif (
+                            self.config.auth_policy == "paired_or_allowlist"
+                            and ("Paired" in changed or "Bonded" in changed or "Trusted" in changed)
+                        ):
+                            async def _recheck_auth() -> None:
+                                ok, *_ = await self.authorizer.resolve_and_authorize(path)
+                                if not ok and session.active_device_path == path:
+                                    await session.handle_disconnect()
+
+                            asyncio.create_task(_recheck_auth())
+
+                elif (
+                    member == "InterfacesRemoved"
+                    and iface == "org.freedesktop.DBus.ObjectManager"
+                    and isinstance(body, (list, tuple))
+                    and len(body) >= 2
+                    and isinstance(body[0], str)
+                ):
+                    removed_path = body[0]
+                    if "org.bluez.Device1" in (body[1] or ()):
+                        self.authorizer.invalidate(removed_path)
+                        if removed_path == session.active_device_path and session.session_authorized:
                             asyncio.create_task(session.handle_disconnect())
             except Exception:
                 pass
@@ -796,4 +1069,5 @@ class BluezBleTransport:
         self.session.gatt_registered = False
         self.session.advertising_registered = False
         self._started = False
+        self.authorizer.invalidate()
         await self.session.handle_disconnect()

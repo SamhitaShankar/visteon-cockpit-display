@@ -1,0 +1,276 @@
+"""Day 7A.4 regression tests for BlueZ Device1 D-Bus authorization integration."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from app.ble_gatt_server import BleConfig, BluezBleTransport
+from app.ble_protocol import decode_android_envelope, fragment_message
+from app.models import CockpitStatePatch
+from app.state_manager import CockpitStateManager
+
+
+@dataclass
+class _MockVariant:
+    value: Any
+
+
+class _MockPropsIface:
+    def __init__(self, props: dict[str, Any], should_fail: bool = False) -> None:
+        self._props = props
+        self._should_fail = should_fail
+
+    async def call_get_all(self, interface_name: str) -> dict[str, Any]:
+        assert interface_name == "org.bluez.Device1"
+        if self._should_fail:
+            raise RuntimeError("D-Bus GetAll failed")
+        return {k: _MockVariant(v) for k, v in self._props.items()}
+
+
+class _MockProxyObject:
+    def __init__(self, props: dict[str, Any], should_fail: bool = False) -> None:
+        self._iface = _MockPropsIface(props, should_fail=should_fail)
+
+    def get_interface(self, name: str) -> _MockPropsIface:
+        assert name == "org.freedesktop.DBus.Properties"
+        return self._iface
+
+
+class _MockDbusBus:
+    def __init__(self) -> None:
+        self.devices: dict[str, dict[str, Any]] = {}
+        self.failing_paths: set[str] = set()
+        self.introspect_calls: dict[str, int] = {}
+
+    async def introspect(self, bus_name: str, path: str) -> dict[str, Any]:
+        assert bus_name == "org.bluez"
+        self.introspect_calls[path] = self.introspect_calls.get(path, 0) + 1
+        if path in self.failing_paths:
+            raise RuntimeError("No such object")
+        return {"path": path}
+
+    def get_proxy_object(self, bus_name: str, path: str, _intro: Any) -> _MockProxyObject:
+        assert bus_name == "org.bluez"
+        if path not in self.devices:
+            return _MockProxyObject({}, should_fail=True)
+        return _MockProxyObject(self.devices[path], should_fail=path in self.failing_paths)
+
+
+def _make_transport(
+    policy: str = "paired_or_allowlist",
+    allowed: set[str] | None = None,
+) -> tuple[BluezBleTransport, CockpitStateManager, _MockDbusBus, list[bytes]]:
+    mgr = CockpitStateManager(source_mode="live")
+    notified: list[bytes] = []
+
+    async def on_patch(p: CockpitStatePatch) -> None:
+        mgr.apply_patch(p)
+
+    cfg = BleConfig(
+        enabled=True,
+        adapter="hci0",
+        local_name="Visteon-Pi",
+        auth_policy=policy,
+        allowed_devices=allowed or set(),
+        notify_pace_s=0.0,
+    )
+    transport = BluezBleTransport(mgr, cfg, on_patch=on_patch)
+    bus = _MockDbusBus()
+    transport._bus = bus
+
+    async def fake_notify(pkt: bytes) -> None:
+        notified.append(pkt)
+
+    transport.session._on_notify_packet = fake_notify
+    return transport, mgr, bus, notified
+
+
+def test_paired_rpa_device_accepted_and_cached_under_paired_or_allowlist() -> None:
+    async def _run() -> None:
+        transport, mgr, bus, _ = _make_transport("paired_or_allowlist")
+        # Path has resolvable random address; Device1.Address holds bonded identity
+        rpa_path = "/org/bluez/hci0/dev_5E_12_34_56_78_9A"
+        bus.devices[rpa_path] = {
+            "Address": "AA:BB:CC:DD:EE:FF",
+            "AddressType": "public",
+            "Paired": True,
+            "Bonded": True,
+            "Trusted": False,
+            "Blocked": False,
+        }
+
+        dev_info = json.dumps(
+            {"v": 1, "t": "dev_info", "ts": 1000, "p": {"model": "Realme GT", "proto_v": 1}}
+        ).encode("utf-8")
+        pkts = fragment_message(1, dev_info, att_payload_size=20)
+        assert len(pkts) > 1
+
+        for pkt in pkts:
+            ok, err = await transport.authorize_and_handle_telemetry_write(
+                pkt, {"device": _MockVariant(rpa_path), "mtu": _MockVariant(23)}
+            )
+            assert ok and err is None
+
+        assert mgr.snapshot.connection.android_connected is True
+        assert mgr.snapshot.connection.device_name == "Realme GT"
+        assert transport.session.active_device_address == "AA:BB:CC:DD:EE:FF"
+        # Cached after first fragment: only 1 D-Bus introspect for all chunks
+        assert bus.introspect_calls[rpa_path] == 1
+
+    asyncio.run(_run())
+
+
+def test_unpaired_blocked_and_missing_device_rejected() -> None:
+    async def _run() -> None:
+        transport, mgr, bus, _ = _make_transport("paired_or_allowlist")
+        unpaired_path = "/org/bluez/hci0/dev_11_22_33_44_55_66"
+        blocked_path = "/org/bluez/hci0/dev_77_88_99_AA_BB_CC"
+
+        bus.devices[unpaired_path] = {
+            "Address": "11:22:33:44:55:66",
+            "Paired": False,
+            "Bonded": False,
+            "Trusted": False,
+            "Blocked": False,
+        }
+        bus.devices[blocked_path] = {
+            "Address": "77:88:99:AA:BB:CC",
+            "Paired": True,
+            "Bonded": True,
+            "Trusted": True,
+            "Blocked": True,
+        }
+
+        pkt = fragment_message(1, b'{"v":1,"t":"veh_state","p":{"spd_kmh":10}}', att_payload_size=244)[0]
+
+        # 1. Unpaired & non-allowlisted rejected
+        ok1, err1 = await transport.authorize_and_handle_telemetry_write(
+            pkt, {"device": _MockVariant(unpaired_path)}
+        )
+        assert not ok1 and "Unauthorized" in (err1 or "")
+
+        # 2. Blocked device rejected even if Paired=True and Trusted=True
+        ok2, err2 = await transport.authorize_and_handle_telemetry_write(
+            pkt, {"device": _MockVariant(blocked_path)}
+        )
+        assert not ok2 and "Unauthorized" in (err2 or "")
+
+        # 3. Missing or invalid device path rejected (fail closed)
+        ok3, err3 = await transport.authorize_and_handle_telemetry_write(pkt, {})
+        assert not ok3 and "Unauthorized" in (err3 or "")
+        ok4, err4 = await transport.authorize_and_handle_telemetry_write(
+            pkt, {"device": _MockVariant("/invalid/path")}
+        )
+        assert not ok4 and "Unauthorized" in (err4 or "")
+
+        # 4. Command-result write also enforces authorization
+        ok5, err5 = await transport.authorize_and_handle_command_result_write(
+            pkt, {"device": _MockVariant(unpaired_path)}
+        )
+        assert not ok5 and "Unauthorized" in (err5 or "")
+
+        assert mgr.snapshot.connection.android_connected is False
+
+    asyncio.run(_run())
+
+
+def test_allowlist_and_bonded_identity_and_cmd_res_write() -> None:
+    async def _run() -> None:
+        # Allowlist specifies bonded identity MAC, while path has RPA
+        transport, mgr, bus, notified = _make_transport("allowlist", allowed={"AA:BB:CC:DD:EE:FF"})
+        rpa_path = "/org/bluez/hci0/dev_4A_11_22_33_44_55"
+        bus.devices[rpa_path] = {
+            "Address": "AA:BB:CC:DD:EE:FF",
+            "AddressType": "public",
+            "Paired": False,
+            "Bonded": False,
+            "Trusted": False,
+            "Blocked": False,
+        }
+
+        dev_pkt = fragment_message(
+            1, b'{"v":1,"t":"dev_info","p":{"model":"Realme","proto_v":1}}', att_payload_size=244
+        )[0]
+        ok, err = await transport.authorize_and_handle_telemetry_write(
+            dev_pkt, {"device": _MockVariant(rpa_path), "mtu": _MockVariant(247)}
+        )
+        assert ok and err is None
+
+        # Subscribe & round-trip PING through authorize_and_handle_command_result_write
+        transport.session.set_notify_subscribed(True)
+
+        async def respond() -> None:
+            while not notified:
+                await asyncio.sleep(0.005)
+            cmd_env = decode_android_envelope(notified[0][6:])
+            req_id = cmd_env["id"]
+            res_raw = json.dumps(
+                {"v": 1, "t": "cmd_res", "p": {"req_id": req_id, "cmd": "PING", "ok": True, "msg": "pong"}}
+            ).encode("utf-8")
+            res_pkt = fragment_message(9, res_raw, att_payload_size=244)[0]
+            ok_r, err_r = await transport.authorize_and_handle_command_result_write(
+                res_pkt, {"device": _MockVariant(rpa_path)}
+            )
+            assert ok_r and err_r is None
+
+        task = asyncio.create_task(respond())
+        ok_p, _, msg_p, _ = await transport.session.send_command("PING")
+        await task
+        assert ok_p is True and msg_p == "pong"
+
+    asyncio.run(_run())
+
+
+def test_unauthorized_notify_gating_invalidation_and_rate_limited_logging(caplog: Any) -> None:
+    async def _run() -> None:
+        transport, mgr, bus, _ = _make_transport("paired_or_allowlist")
+        dev_path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+        bus.devices[dev_path] = {
+            "Address": "AA:BB:CC:DD:EE:FF",
+            "Paired": False,
+            "Bonded": False,
+            "Trusted": False,
+            "Blocked": False,
+        }
+
+        # Unauthorized subscriber calling StartNotify cannot receive commands
+        transport.session.set_notify_subscribed(True)
+        ok_cmd, code_cmd, _, _ = await transport.session.send_command("PING")
+        assert not ok_cmd and code_cmd == "ANDROID_DISCONNECTED"
+
+        # Repeated rejected writes emit rate-limited warning (1 log, not 10)
+        pkt = fragment_message(1, b'{"v":1,"t":"veh_state","p":{"spd_kmh":20}}', att_payload_size=244)[0]
+        with caplog.at_level(logging.WARNING, logger="visteon.ble"):
+            for _ in range(10):
+                ok_w, _ = await transport.authorize_and_handle_telemetry_write(
+                    pkt, {"device": _MockVariant(dev_path)}
+                )
+                assert not ok_w
+        warn_records = [r for r in caplog.records if "BLE device rejected" in r.message]
+        assert len(warn_records) == 1
+
+        # Pair device + invalidate cache -> now accepted
+        bus.devices[dev_path]["Paired"] = True
+        bus.devices[dev_path]["Bonded"] = True
+        transport.authorizer.invalidate(dev_path)
+        ok_paired, err_paired = await transport.authorize_and_handle_telemetry_write(
+            pkt, {"device": _MockVariant(dev_path)}
+        )
+        assert ok_paired and err_paired is None
+
+        # Unpairing + disconnect invalidates auth and clears session
+        bus.devices[dev_path]["Paired"] = False
+        bus.devices[dev_path]["Bonded"] = False
+        await transport.session.handle_disconnect()
+        transport.authorizer.invalidate()
+        ok_after, _ = await transport.authorize_and_handle_telemetry_write(
+            pkt, {"device": _MockVariant(dev_path)}
+        )
+        assert not ok_after
+
+    asyncio.run(_run())
