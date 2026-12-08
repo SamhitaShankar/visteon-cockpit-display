@@ -118,6 +118,30 @@ Confirm `"ok": true`, `"ble.running": true`, and `"ble.advertising": true` (or c
 
 1. Enable the mobile hotspot on the phone (or dedicated hotspot). **Disable AP/client isolation** if your hotspot has that toggle; client isolation blocks tablet-to-Pi HTTP/WebSocket traffic.
 2. Connect the **Raspberry Pi** and **tablet** (and optional laptop) to the hotspot Wi-Fi.
+
+---
+
+## 11. Day 7A.4 BlueZ Pairing Agent & Bonded Reconnection Requirements
+
+Because `CommandNotifyChar` uses `Flags = ["encrypt-notify"]` under `VISTEON_BLE_AUTH_POLICY=paired_or_allowlist`, BlueZ rejects unencrypted CCCD (`0x2902`) writes with `ATT Insufficient Encryption (0x0f)`, prompting Android to initiate LE Secure Connections (`SMP_Pair`).
+
+### Initial Secure Pairing (One-Time per Phone)
+1. Ensure the Pi adapter is powered and pairable, with a BlueZ pairing agent registered during initial setup:
+   ```bash
+   sudo rfkill unblock bluetooth
+   sudo systemctl enable --now bluetooth
+   bluetoothctl power on
+   bluetoothctl pairable on
+   # Interactive pairing session (or NoInputNoOutput for headless JustWorks):
+   bluetoothctl --agent DisplayYesNo   # or --agent NoInputNoOutput for headless setup
+   ```
+2. Pair and bond the Android phone once (verify `Paired: yes` and `Bonded: yes` in `bluetoothctl devices Bonded` / `bluetoothctl info <MAC>`).
+3. Once bonded, you may set `bluetoothctl pairable off` if you want to block new unsolicited pairings while keeping existing bonded phones authorized.
+
+### Subsequent Bonded Reconnections (Production Boot / Restart)
+- Once bonded, Android and BlueZ retain the LE LTK/IRK across backend restarts and Pi reboots; no pairing agent interaction is required for subsequent connections.
+- If a prior GATT handle layout change left a stale cache on a bonded phone, the Android app (`VisteonBleManager`) automatically calls `BluetoothGatt.refresh()` + rediscovery on `status=1`, `status=14`, `status=3`, or missing Visteon service, recovering without removing the bond.
+- Keep `VISTEON_BLE_AUTH_POLICY=paired_or_allowlist` and `VISTEON_BLE_GATT_BASE_HANDLE=0x0040` in `/home/raspi/visteon-cockpit-display/.env`.
 3. Discover the Pi's dynamic IP address (from the Pi terminal or hotspot connected-devices list):
    ```bash
    hostname -I

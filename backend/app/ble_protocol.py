@@ -233,25 +233,16 @@ def encode_command_envelope(
 
 
 def encode_pi_device_info(device_name: str = "Visteon-Pi") -> bytes:
+    """Encode compact bootstrap DeviceInfo JSON fitting within MTU 247 (<= 246 B)."""
     payload = {
         "device_id": device_name,
         "model": "VisteonPiDashboard",
-        "fw": "7A.2",
+        "fw": "7A.4",
         "proto_v": PROTOCOL_VERSION,
         "tx": "ble",
         "max_mtu": TARGET_MTU,
         "max_msg": MAX_MESSAGE_BYTES,
-        "caps": ["nav", "veh", "cmd"],
-        "cmds": [
-            "PING",
-            "GET_CAPABILITIES",
-            "GET_SYNC",
-            "GET_NAV",
-            "GET_VEHICLE",
-            "MUTE_NAV",
-            "UNMUTE_NAV",
-            "STOP_NAV",
-        ],
+        "caps": ["nav", "veh", "media", "notif", "cmd"],
     }
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 

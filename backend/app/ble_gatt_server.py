@@ -58,8 +58,13 @@ class GattHandleLayout:
 def allocate_gatt_handles(base_handle: int = DEFAULT_GATT_BASE_HANDLE) -> GattHandleLayout:
     """Allocate non-overlapping uint16 ATT handles for Visteon GATT service and chars.
 
-    Layout from base_handle:
-      +0: GattService1 declaration (1 handle)
+    In BlueZ src/gatt-database.c (database_add_chrc -> gatt_db_service_insert_characteristic),
+    GattCharacteristic1.Handle is the characteristic VALUE handle; BlueZ places the
+    Characteristic Declaration (0x2803) at value_handle - 1 and the auto-generated
+    CCCD (0x2902) for notify/indicate characteristics at value_handle + 1.
+
+    Layout from base_handle (e.g. 0x0040..0x0049):
+      +0: GattService1 declaration
       +1: TelemetryWriteChar declaration (+2 value)
       +3: CommandNotifyChar declaration (+4 value, +5 BlueZ-managed CCCD 0x2902)
       +6: CommandResultWriteChar declaration (+7 value)
@@ -71,10 +76,10 @@ def allocate_gatt_handles(base_handle: int = DEFAULT_GATT_BASE_HANDLE) -> GattHa
         )
     layout = GattHandleLayout(
         service_handle=base_handle,
-        telemetry_handle=base_handle + 1,
-        command_notify_handle=base_handle + 3,
-        command_result_handle=base_handle + 6,
-        device_info_handle=base_handle + 8,
+        telemetry_handle=base_handle + 2,
+        command_notify_handle=base_handle + 4,
+        command_result_handle=base_handle + 7,
+        device_info_handle=base_handle + 9,
     )
     occupied = [
         base_handle,
@@ -560,6 +565,20 @@ class BleSessionController:
             data = {**data, "rtt_ms": rtt_ms}
             pending.future.set_result((ok_flag, code, msg, data))
 
+        # Reconcile optional embedded states from BleCommandResultPayload (dev_info, nav, media)
+        if self._on_patch is not None:
+            for sub_key, msg_type in (("dev_info", "dev_info"), ("nav", "nav_state"), ("media", "media_state")):
+                sub_payload = p.get(sub_key)
+                if isinstance(sub_payload, dict):
+                    sub_patch = map_android_envelope_to_patch(
+                        {"v": 1, "t": msg_type, "p": sub_payload},
+                        self.state_manager.snapshot,
+                        artwork_cache=self.state_manager.artwork_cache,
+                        transport_hint="ble",
+                    )
+                    if sub_patch is not None:
+                        await self._on_patch(sub_patch)
+
         return (True, None)
 
     async def send_command(
@@ -736,7 +755,9 @@ class BluezBleTransport:
 
     @classmethod
     def build_managed_objects_spec(
-        cls, layout: GattHandleLayout
+        cls,
+        layout: GattHandleLayout,
+        notify_encrypted: bool = False,
     ) -> dict[str, dict[str, dict[str, tuple[str, Any]]]]:
         """Pure-Python specification of ObjectManager paths, interfaces, and typed properties."""
         service_path = cls.SERVICE_PATH
@@ -760,7 +781,7 @@ class BluezBleTransport:
                 "org.bluez.GattCharacteristic1": {
                     "UUID": ("s", CHAR_COMMAND_NOTIFY_UUID),
                     "Service": ("o", service_path),
-                    "Flags": ("as", ["notify"]),
+                    "Flags": ("as", ["encrypt-notify"] if notify_encrypted else ["notify"]),
                     "Notifying": ("b", False),
                     "Handle": ("q", layout.command_notify_handle),
                 }
@@ -837,6 +858,23 @@ class BluezBleTransport:
 
         return False
 
+    def read_device_info_slice(
+        self,
+        offset: int = 0,
+        mtu: int | None = None,
+    ) -> tuple[bytes, str | None]:
+        """Slice bootstrap DeviceInfo JSON safely for ATT Read / Read Blob requests."""
+        data = self.session.read_device_info_bytes()
+        if offset < 0 or offset > len(data):
+            return (b"", "Invalid offset")
+        if offset == len(data):
+            return (b"", None)
+        effective_mtu = mtu if (isinstance(mtu, int) and mtu >= 23) else self.session.negotiated_mtu
+        if isinstance(effective_mtu, int) and effective_mtu >= 23:
+            max_chunk = max(1, effective_mtu - 1)
+            return (data[offset : offset + max_chunk], None)
+        return (data[offset:], None)
+
     async def authorize_and_handle_telemetry_write(
         self, packet: bytes, options: dict[str, Any]
     ) -> tuple[bool, str | None]:
@@ -880,29 +918,57 @@ class BluezBleTransport:
             raise RuntimeError("Command notify characteristic is not exported")
         self._cmd_char_iface.send_notify(packet)
 
-    async def start(self) -> bool:
-        if not self.config.enabled:
-            logger.info("BLE GATT transport disabled by configuration")
-            return False
+    @classmethod
+    def create_message_bus(cls, bus_type: Any = None) -> Any:
+        """Create a dbus-next MessageBus that suppresses SendReply.__exit__ None-return leaks.
 
-        try:
-            from dbus_next import BusType, DBusError, Variant  # type: ignore[import-not-found]
-            from dbus_next.aio import MessageBus  # type: ignore[import-not-found]
-            from dbus_next.service import (  # type: ignore[import-not-found]
-                ServiceInterface,
-                dbus_property,
-                method,
-                PropertyAccess,
-            )
-        except Exception as exc:
-            logger.warning("dbus-next unavailable; BLE GATT server disabled: %s", exc)
-            return False
+        In dbus-next 0.2.3, BaseMessageBus._send_reply.<locals>.SendReply.__exit__
+        calls self._exit(...) without returning True, causing MessageBus._make_method_handler
+        done() callbacks to re-raise DBusError into asyncio's loop exception handler even
+        after sending the D-Bus error reply.
+        """
+        from dbus_next import BusType  # type: ignore[import-not-found]
+        from dbus_next.aio import MessageBus  # type: ignore[import-not-found]
 
-        try:
-            self._bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
-        except Exception as exc:
-            logger.warning("Could not connect to system D-Bus for BlueZ: %s", exc)
-            return False
+        class _SendReplyProxy:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __call__(self, msg: Any) -> Any:
+                return self._inner(msg)
+
+            def __enter__(self) -> Any:
+                return self._inner.__enter__()
+
+            def __exit__(self, exc_type: Any, exc_value: Any, tb: Any) -> bool:
+                self._inner.__exit__(exc_type, exc_value, tb)
+                return exc_type is not None
+
+            def send_error(self, exc: Any) -> Any:
+                return self._inner.send_error(exc)
+
+        class _SafeMethodMessageBus(MessageBus):
+            def _make_method_handler(self, interface: Any, method_obj: Any) -> Any:
+                inner_handler = super()._make_method_handler(interface, method_obj)
+                if not asyncio.iscoroutinefunction(method_obj.fn):
+                    return inner_handler
+
+                def safe_handler(msg: Any, send_reply: Any) -> Any:
+                    return inner_handler(msg, _SendReplyProxy(send_reply))
+
+                return safe_handler
+
+        return _SafeMethodMessageBus(bus_type=bus_type or BusType.SYSTEM)
+
+    def export_gatt_interfaces(self, bus: Any) -> dict[str, Any]:
+        """Instantiate and export all BlueZ GATT + ObjectManager + Advertisement interfaces."""
+        from dbus_next import DBusError, Variant  # type: ignore[import-not-found]
+        from dbus_next.service import (  # type: ignore[import-not-found]
+            ServiceInterface,
+            dbus_property,
+            method,
+            PropertyAccess,
+        )
 
         transport_self = self
         session = self.session
@@ -980,6 +1046,8 @@ class BluezBleTransport:
                     logger.warning("Unexpected telemetry WriteValue error: %s", type(exc).__name__)
                     raise DBusError("org.bluez.Error.Failed", "Telemetry write failed")
 
+        notify_flags = ["encrypt-notify"] if self.config.auth_policy == "paired_or_allowlist" else ["notify"]
+
         class CommandNotifyChar(ServiceInterface):
             def __init__(self) -> None:
                 super().__init__("org.bluez.GattCharacteristic1")
@@ -997,7 +1065,7 @@ class BluezBleTransport:
 
             @dbus_property(access=PropertyAccess.READ)
             def Flags(self) -> "as":  # type: ignore[name-defined]
-                return ["notify"]
+                return notify_flags
 
             @dbus_property(access=PropertyAccess.READWRITE)
             def Handle(self) -> "q":  # type: ignore[name-defined]
@@ -1108,11 +1176,15 @@ class BluezBleTransport:
 
             @method()
             def ReadValue(self, options: "a{sv}") -> "ay":  # type: ignore[name-defined]
-                offset = options.get("offset").value if "offset" in options else 0
-                data = session.read_device_info_bytes()
-                if offset < 0 or offset > len(data):
-                    raise DBusError("org.bluez.Error.InvalidOffset", "Invalid offset")
-                return data[offset:]
+                offset = _unwrap_dbus_variant(options.get("offset"), 0)
+                mtu_opt = _unwrap_dbus_variant(options.get("mtu"))
+                chunk, err = transport_self.read_device_info_slice(
+                    offset=int(offset) if isinstance(offset, int) else -1,
+                    mtu=int(mtu_opt) if isinstance(mtu_opt, int) else None,
+                )
+                if err is not None:
+                    raise DBusError("org.bluez.Error.InvalidOffset", err)
+                return chunk
 
         class ObjectManager(ServiceInterface):
             def __init__(self, managed: dict[str, dict[str, dict[str, Any]]]) -> None:
@@ -1151,7 +1223,10 @@ class BluezBleTransport:
         c3 = DeviceInfoReadChar()
         self._cmd_char_iface = c1
 
-        spec = self.build_managed_objects_spec(layout)
+        spec = self.build_managed_objects_spec(
+            layout,
+            notify_encrypted=(self.config.auth_policy == "paired_or_allowlist"),
+        )
         managed = {
             obj_path: {
                 iface_name: {
@@ -1166,13 +1241,44 @@ class BluezBleTransport:
         om = ObjectManager(managed)
         adv = Advertisement()
 
-        self._bus.export(self.APP_PATH, om)
-        self._bus.export(service_path, svc)
-        self._bus.export(f"{service_path}/char0", c0)
-        self._bus.export(f"{service_path}/char1", c1)
-        self._bus.export(f"{service_path}/char2", c2)
-        self._bus.export(f"{service_path}/char3", c3)
-        self._bus.export(adv_path, adv)
+        bus.export(self.APP_PATH, om)
+        bus.export(service_path, svc)
+        bus.export(f"{service_path}/char0", c0)
+        bus.export(f"{service_path}/char1", c1)
+        bus.export(f"{service_path}/char2", c2)
+        bus.export(f"{service_path}/char3", c3)
+        bus.export(adv_path, adv)
+        return {
+            "service": svc,
+            "telemetry": c0,
+            "command_notify": c1,
+            "command_result": c2,
+            "device_info": c3,
+            "object_manager": om,
+            "advertisement": adv,
+        }
+
+    async def start(self) -> bool:
+        session = self.session
+        if not self.config.enabled:
+            logger.info("BLE GATT transport disabled by configuration")
+            return False
+
+        try:
+            from dbus_next import BusType  # type: ignore[import-not-found]
+        except Exception as exc:
+            logger.warning("dbus-next unavailable; BLE GATT server disabled: %s", exc)
+            return False
+
+        try:
+            self._bus = await self.create_message_bus(BusType.SYSTEM).connect()
+        except Exception as exc:
+            logger.warning("Could not connect to system D-Bus for BlueZ: %s", exc)
+            return False
+
+        service_path = self.SERVICE_PATH
+        adv_path = self.ADV_PATH
+        self.export_gatt_interfaces(self._bus)
 
         # Verify GattManager1 & LEAdvertisingManager1 on adapter and register with bounded retries
         try:

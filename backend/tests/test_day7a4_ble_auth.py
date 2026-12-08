@@ -280,12 +280,27 @@ def test_deterministic_gatt_handle_allocation_and_collision_guards() -> None:
     from app.ble_gatt_server import DEFAULT_GATT_BASE_HANDLE, allocate_gatt_handles
 
     layout = allocate_gatt_handles(DEFAULT_GATT_BASE_HANDLE)
+    # BlueZ GattCharacteristic1.Handle is the VALUE handle; decl is value - 1, CCCD is value + 1.
     assert layout.service_handle == 0x0040
-    assert layout.telemetry_handle == 0x0041
-    assert layout.command_notify_handle == 0x0043
-    # +3 decl, +4 value, +5 BlueZ-managed CCCD -> next char starts at +6
-    assert layout.command_result_handle == 0x0046
-    assert layout.device_info_handle == 0x0048
+    assert layout.telemetry_handle == 0x0042       # 0x0041 decl, 0x0042 value
+    assert layout.command_notify_handle == 0x0044  # 0x0043 decl, 0x0044 value, 0x0045 CCCD
+    assert layout.command_result_handle == 0x0047  # 0x0046 decl, 0x0047 value
+    assert layout.device_info_handle == 0x0049     # 0x0048 decl, 0x0049 value
+
+    occupied_att_slots = [
+        layout.service_handle,
+        layout.telemetry_handle - 1,
+        layout.telemetry_handle,
+        layout.command_notify_handle - 1,
+        layout.command_notify_handle,
+        layout.command_notify_handle + 1,  # BlueZ-managed CCCD
+        layout.command_result_handle - 1,
+        layout.command_result_handle,
+        layout.device_info_handle - 1,
+        layout.device_info_handle,
+    ]
+    assert occupied_att_slots == list(range(0x0040, 0x004A))
+    assert len(set(occupied_att_slots)) == 10
 
     # Out-of-bounds base handles must raise ValueError
     for bad_base in (0x0000, 0xFFF8, 0x10000):
@@ -294,6 +309,40 @@ def test_deterministic_gatt_handle_allocation_and_collision_guards() -> None:
             assert False, f"Expected ValueError for base=0x{bad_base:x}"
         except ValueError:
             pass
+
+
+def test_device_info_payload_size_and_read_slicing() -> None:
+    from app.ble_protocol import encode_pi_device_info
+
+    raw = encode_pi_device_info("Visteon-Pi")
+    # Must fit inside a single ATT Read Response at Android's Client RX MTU 247 (max 246 B)
+    assert len(raw) <= 246
+    parsed = json.loads(raw.decode("utf-8"))
+    for req_key in ("device_id", "model", "fw", "proto_v", "tx", "max_mtu", "max_msg", "caps"):
+        assert req_key in parsed
+
+    transport, _, _, _ = _make_transport("paired_or_allowlist")
+    # Single read at MTU 247 returns complete JSON
+    chunk_247, err_247 = transport.read_device_info_slice(offset=0, mtu=247)
+    assert err_247 is None
+    assert chunk_247 == raw
+
+    # Long-read chunking at MTU 23 (22 B ATT Read/Read Blob payload)
+    reassembled = bytearray()
+    offset = 0
+    while offset < len(raw):
+        chunk_23, err_23 = transport.read_device_info_slice(offset=offset, mtu=23)
+        assert err_23 is None
+        assert 1 <= len(chunk_23) <= 22
+        reassembled.extend(chunk_23)
+        offset += len(chunk_23)
+    assert bytes(reassembled) == raw
+    eof_chunk, eof_err = transport.read_device_info_slice(offset=len(raw), mtu=23)
+    assert eof_err is None and eof_chunk == b""
+
+    # Invalid offset rejected cleanly
+    _, bad_err = transport.read_device_info_slice(offset=len(raw) + 1, mtu=247)
+    assert bad_err is not None
 
 
 def test_object_manager_spec_consistent_with_handles_and_uuids() -> None:
@@ -315,20 +364,20 @@ def test_object_manager_spec_consistent_with_handles_and_uuids() -> None:
 
     c0 = spec[f"{BluezBleTransport.SERVICE_PATH}/char0"]["org.bluez.GattCharacteristic1"]
     assert c0["UUID"] == ("s", CHAR_TELEMETRY_WRITE_UUID)
-    assert c0["Handle"] == ("q", 0x0051)
+    assert c0["Handle"] == ("q", 0x0052)
 
     c1 = spec[f"{BluezBleTransport.SERVICE_PATH}/char1"]["org.bluez.GattCharacteristic1"]
     assert c1["UUID"] == ("s", CHAR_COMMAND_NOTIFY_UUID)
     assert c1["Notifying"] == ("b", False)
-    assert c1["Handle"] == ("q", 0x0053)
+    assert c1["Handle"] == ("q", 0x0054)
 
     c2 = spec[f"{BluezBleTransport.SERVICE_PATH}/char2"]["org.bluez.GattCharacteristic1"]
     assert c2["UUID"] == ("s", CHAR_COMMAND_RESULT_WRITE_UUID)
-    assert c2["Handle"] == ("q", 0x0056)
+    assert c2["Handle"] == ("q", 0x0057)
 
     c3 = spec[f"{BluezBleTransport.SERVICE_PATH}/char3"]["org.bluez.GattCharacteristic1"]
     assert c3["UUID"] == ("s", CHAR_DEVICE_INFO_READ_UUID)
-    assert c3["Handle"] == ("q", 0x0058)
+    assert c3["Handle"] == ("q", 0x0059)
 
 
 def test_gatt_registration_failure_prevents_advertising_and_cleans_up() -> None:
@@ -423,9 +472,9 @@ def test_repeated_stop_and_reregister_resets_flags_and_preserves_handle_layout()
         assert transport.session.advertising_registered is False
         assert transport._started is False
 
-        # Re-registering preserves exact deterministic handle layout
+        # Re-registering preserves exact deterministic value handle layout
         assert await transport.register_application_and_advertisement(_CycleGattMgr(), _CycleAdvMgr()) is True
         assert transport.handle_layout.service_handle == 0x0040
-        assert transport.handle_layout.command_notify_handle == 0x0043
+        assert transport.handle_layout.command_notify_handle == 0x0044
 
     asyncio.run(_run())

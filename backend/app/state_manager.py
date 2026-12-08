@@ -403,7 +403,7 @@ class CockpitStateManager:
                 CockpitStatePatch(media=media),
             )
         if cmd == "MEDIA_SEEK":
-            pos_ms = int(args.get("pos_ms", 0))
+            pos_ms = int(args.get("pos_ms", args.get("position_ms", 0)))
             media.position_ms = max(0, pos_ms)
             return (
                 CommandResultPayload(
