@@ -569,8 +569,6 @@ class BluezBleTransport:
                 self._notifying = False
                 session.set_notify_subscribed(False)
                 self.emit_properties_changed({"Notifying": False})
-                if session.session_authorized:
-                    asyncio.create_task(session.handle_disconnect())
 
             def send_notify(self, payload: bytes) -> None:
                 self._value = payload

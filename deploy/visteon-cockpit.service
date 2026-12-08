@@ -1,16 +1,23 @@
-# Example systemd service for Visteon Connected Cockpit (configure User/WorkingDirectory/ExecStart)
+# Visteon Connected Cockpit systemd service (Raspberry Pi 4 / Debian 13 / BlueZ 5.82 / Python 3.13)
+# Adjust User and paths if your Pi username is not "raspi".
 [Unit]
-Description=Visteon Connected Cockpit FastAPI Server
-After=network.target bluetooth.target
+Description=Visteon Connected Cockpit FastAPI + BLE GATT Server
+After=bluetooth.target network.target
+Wants=bluetooth.target
 
 [Service]
 Type=simple
-User=pi
-WorkingDirectory=/opt/visteon-cockpit-display/backend
-EnvironmentFile=/opt/visteon-cockpit-display/.env
-ExecStart=/opt/visteon-cockpit-display/.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
-Restart=always
+User=raspi
+Group=raspi
+WorkingDirectory=/home/raspi/visteon-cockpit-display
+EnvironmentFile=/home/raspi/visteon-cockpit-display/.env
+ExecStart=/home/raspi/visteon-cockpit-display/.venv/bin/python -m uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
+Restart=on-failure
 RestartSec=3
+TimeoutStopSec=10
+KillSignal=SIGINT
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

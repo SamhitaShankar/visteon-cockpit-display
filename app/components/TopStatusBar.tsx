@@ -8,6 +8,8 @@ import {
   IconBluetoothOff,
   IconMapPin,
   IconMapPinOff,
+  IconMaximize,
+  IconMinimize,
   IconSettings,
 } from "@tabler/icons-react";
 import {
@@ -71,6 +73,33 @@ export function TopStatusBar() {
       hour12: false,
     }),
   );
+
+  const [isFullscreen, setIsFullscreen] = useState(
+    () => typeof document !== "undefined" && Boolean(document.fullscreenElement),
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
+
+  const canFullscreen =
+    typeof document !== "undefined" &&
+    Boolean(document.fullscreenEnabled ?? document.documentElement?.requestFullscreen);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (document.documentElement?.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {
+      // Browser restricted fullscreen or user gesture rejected; keep UI stable
+    }
+  };
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -259,6 +288,20 @@ export function TopStatusBar() {
             </span>
           )}
         </button>
+
+        {/* Fullscreen toggle (tablet kiosk convenience) */}
+        {canFullscreen && (
+          <button
+            type="button"
+            onClick={() => void toggleFullscreen()}
+            data-testid="toggle-fullscreen-btn"
+            aria-label={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+            title={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-transparent text-foreground/85 transition hover:border-primary/30 hover:bg-muted/60 sm:h-9 sm:w-9"
+          >
+            {isFullscreen ? <IconMinimize size={17} stroke={1.75} /> : <IconMaximize size={17} stroke={1.75} />}
+          </button>
+        )}
 
         {/* Settings button */}
         <button

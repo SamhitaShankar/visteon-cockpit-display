@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -145,6 +146,7 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
     )
     app.state.ble_transport = ble_transport
     app.state.state_manager = manager
+    client_sessions: dict[WebSocket, dict[str, object]] = {}
 
     @app.get("/api/health")
     async def health() -> dict[str, object]:
@@ -200,9 +202,10 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
     async def create_auth_session(request: Request, response: Response) -> dict[str, object]:
         expected = os.getenv("VISTEON_ACCESS_TOKEN", "").strip()
         headers = dict(request.headers)
+        client_host = request.client.host if request.client else None
+        provided = extract_token(headers)
         if expected:
-            provided = extract_token(headers)
-            if not provided or provided != expected:
+            if not provided or not secrets.compare_digest(provided, expected):
                 raise HTTPException(status_code=401, detail="Invalid access token")
             response.set_cookie(
                 key="visteon_session",
@@ -211,12 +214,23 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
                 samesite="lax",
                 path="/",
             )
+            for meta in client_sessions.values():
+                if meta.get("host") == client_host:
+                    meta["headers"] = {**dict(meta.get("headers") or {}), "cookie": f"visteon_session={provided}"}
         return {"ok": True, "authorized": True}
 
     @app.delete("/api/auth/session")
-    async def clear_auth_session(response: Response) -> dict[str, object]:
+    async def clear_auth_session(request: Request, response: Response) -> dict[str, object]:
+        client_host = request.client.host if request.client else None
         response.delete_cookie(key="visteon_session", path="/")
-        return {"ok": True, "authorized": False}
+        for meta in client_sessions.values():
+            if meta.get("host") == client_host and not is_localhost_client(client_host):
+                meta["headers"] = {
+                    k: v
+                    for k, v in dict(meta.get("headers") or {}).items()
+                    if k.lower() not in ("cookie", "authorization", "x-visteon-token")
+                }
+        return {"ok": True, "authorized": is_localhost_client(client_host)}
 
     @app.get("/api/map-config")
     async def map_config() -> dict[str, object]:
@@ -245,9 +259,9 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
             await websocket.close(code=1008)
             return
         client_host = websocket.client.host if websocket.client else None
-        can_control = is_control_authorized(client_host, headers)
         await websocket.accept()
         clients.add(websocket)
+        client_sessions[websocket] = {"host": client_host, "headers": headers}
         try:
             await websocket.send_text(manager.make_snapshot_envelope().model_dump_json())
 
@@ -318,7 +332,12 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
                             "GET_VEHICLE",
                             "MEDIA_GET_STATE",
                         )
-                        if not is_read_cmd and not can_control:
+                        session_meta = client_sessions.get(websocket, {})
+                        can_control_now = is_control_authorized(
+                            client_host,
+                            dict(session_meta.get("headers") or headers),
+                        )
+                        if not is_read_cmd and not can_control_now:
                             res_payload = {
                                 "req_id": msg.req_id,
                                 "cmd": cmd_name,
@@ -411,6 +430,7 @@ def create_app(source_mode: str = SOURCE_MODE) -> FastAPI:
             pass
         finally:
             clients.discard(websocket)
+            client_sessions.pop(websocket, None)
 
     if DIST_DIR.is_dir():
         assets_dir = DIST_DIR / "assets"

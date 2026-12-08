@@ -384,7 +384,7 @@ export function SettingsView() {
               ))}
 
               <div className="rounded-xl border border-border/50 bg-muted/20 px-3.5 py-3 sm:col-span-2">
-                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className="text-[11px] uppercase tracking-wider text-muted-foreground">
                       Remote Control Authorization
@@ -399,6 +399,22 @@ export function SettingsView() {
                           : "Read-Only (Authorization Required)"}
                     </div>
                   </div>
+                  {authStatus?.authorized && !authStatus.localhost && authStatus.token_required && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await fetch("/api/auth/session", {
+                          method: "DELETE",
+                          credentials: "same-origin",
+                        });
+                        const s = await fetch("/api/auth/status", { credentials: "same-origin" });
+                        if (s.ok) setAuthStatus(await s.json());
+                      }}
+                      className="rounded-lg border border-border/70 px-2.5 py-1 text-xs font-medium text-muted-foreground hover:border-red-400/50 hover:text-red-300"
+                    >
+                      Sign Out
+                    </button>
+                  )}
                 </div>
                 {authStatus && !authStatus.authorized && authStatus.token_required && (
                   <form onSubmit={handleAuthorizeDisplay} className="mt-2.5 flex gap-2">

@@ -417,7 +417,7 @@ def _normalize_notif_source(p: dict[str, Any]) -> str:
         return "Instagram"
     if cat == "SMS":
         return "SMS"
-    if cat == "CALL":
+    if cat in ("PHONE_CALL", "CALL"):
         return "Phone"
     app = p.get("app")
     if isinstance(app, str) and app.strip():
@@ -434,26 +434,52 @@ def _to_notification_item(p: dict[str, Any], now_ms: int) -> NotificationItem | 
         return None
 
     op = str(p.get("op") or "POSTED").strip().upper()
-    lifecycle = "removed" if op == "REMOVED" else ("updated" if op == "UPDATED" else "posted")
-
     ev_type = str(p.get("type") or "").strip().upper()
-    cat = str(p.get("cat") or "").strip().upper()
-    category = "call" if (ev_type == "CALL" or cat == "CALL") else "message"
-
-    prio_raw = str(p.get("prio") or "NORMAL").strip().upper()
-    priority = (
-        prio_raw.lower()
-        if prio_raw in ("LOW", "NORMAL", "HIGH", "URGENT")
-        else "normal"
+    lifecycle = (
+        "removed"
+        if op in ("REMOVED", "SYNC_CLEAR") or ev_type in ("REMOVED", "SYNC_CLEAR")
+        else ("updated" if op == "UPDATED" else "posted")
     )
 
-    priv_raw = str(p.get("priv") or "FULL").strip().upper()
-    is_private = priv_raw != "FULL"
+    cat = str(p.get("cat") or "").strip().upper()
+    category = (
+        "call"
+        if (ev_type in ("CALL_ALERT", "CALL_UPDATE", "CALL") or cat in ("PHONE_CALL", "CALL"))
+        else "message"
+    )
 
-    sender = p.get("sender").strip() if isinstance(p.get("sender"), str) and p["sender"].strip() else None
-    grp = p.get("grp").strip() if isinstance(p.get("grp"), str) and p["grp"].strip() else None
+    prio_raw = str(p.get("prio") or "NORMAL_MESSAGE").strip().upper()
+    if prio_raw == "HIGH_CALL":
+        priority = "urgent"
+    elif prio_raw == "NORMAL_MESSAGE":
+        priority = "normal"
+    elif prio_raw in ("LOW", "NORMAL", "HIGH", "URGENT"):
+        priority = prio_raw.lower()
+    else:
+        priority = "normal"
+
+    # Fail closed on unknown/missing privacy modes: only SENDER_AND_PREVIEW reveals preview,
+    # SENDER_ONLY reveals sender without preview, APP_ONLY or unknown strips both sender and preview.
+    priv_raw = str(p.get("priv") or "").strip().upper()
+    raw_sender = p.get("sender").strip() if isinstance(p.get("sender"), str) and p["sender"].strip() else None
+    raw_grp = p.get("grp").strip() if isinstance(p.get("grp"), str) and p["grp"].strip() else None
     raw_preview = p.get("preview").strip() if isinstance(p.get("preview"), str) and p["preview"].strip() else None
-    preview = None if is_private else raw_preview
+
+    if priv_raw == "SENDER_AND_PREVIEW":
+        is_private = False
+        sender = raw_sender
+        title = raw_grp or raw_sender
+        preview = raw_preview
+    elif priv_raw == "SENDER_ONLY":
+        is_private = True
+        sender = raw_sender
+        title = raw_grp or raw_sender
+        preview = None
+    else:
+        is_private = True
+        sender = None
+        title = None
+        preview = None
 
     ts_raw = p.get("ts_ms")
     ts_ms = int(ts_raw) if isinstance(ts_raw, int) and ts_raw >= 0 else now_ms
@@ -473,7 +499,7 @@ def _to_notification_item(p: dict[str, Any], now_ms: int) -> NotificationItem | 
         source=_normalize_notif_source(p),
         priority=priority,  # type: ignore[arg-type]
         sender=sender,
-        title=grp or sender,
+        title=title,
         preview=preview,
         private=is_private,
         ts_ms=ts_ms,
@@ -507,6 +533,18 @@ def _map_notif_event(
     current: CockpitSnapshot,
     now_ms: int,
 ) -> CockpitStatePatch | None:
+    op = str(p.get("op") or "").strip().upper()
+    ev_type = str(p.get("type") or "").strip().upper()
+    if op == "SYNC_CLEAR" or ev_type == "SYNC_CLEAR":
+        notif_state = NotificationsState(
+            incoming_call=None,
+            active=[],
+            history=_prune_expired_notifications(current.notifications.history, now_ms),
+            warnings=current.notifications.warnings,
+        )
+        conn = current.connection.model_copy(update={"last_comm_ms": now_ms})
+        return CockpitStatePatch(connection=conn, notifications=notif_state)
+
     item = _to_notification_item(p, now_ms)
     if item is None:
         return None
