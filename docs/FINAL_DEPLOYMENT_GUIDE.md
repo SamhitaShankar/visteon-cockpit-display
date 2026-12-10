@@ -81,7 +81,7 @@ VISTEON_TRANSPORT=ble
 VISTEON_BLE_ENABLED=true
 VISTEON_BLE_ADAPTER=hci0
 VISTEON_BLE_LOCAL_NAME=Visteon-Pi
-VISTEON_BLE_AUTH_POLICY=open_lab
+VISTEON_BLE_AUTH_POLICY=paired_or_allowlist
 VISTEON_ALLOW_LAN_CONTROL=false
 VISTEON_ACCESS_TOKEN=<choose-a-strong-local-token>
 # Optional alternative if using fixed IPs without token:
@@ -99,6 +99,40 @@ sudo cp ~/visteon-cockpit-display/deploy/visteon-cockpit.service /etc/systemd/sy
 sudo systemctl daemon-reload
 sudo systemctl enable visteon-cockpit.service
 ```
+
+### Pi with pi-cluster on port 8000
+
+Use the co-host configuration when `pi-cluster.service` owns port 8000. The Visteon service waits for Bluetooth and listens on Pi loopback port 8001. Apply this after deploying the verified backend source to `/home/raspi/visteon-cockpit-display`. The stock BlueZ override persists across reboot and takes precedence over the existing `experimental.conf`. Keep the experimental configuration file for rollback.
+
+**Raspberry Pi Bash**
+
+```bash
+cd /home/raspi/visteon-cockpit-display
+sudo install -D -m 0644 deploy/visteon-cockpit.service /etc/systemd/system/visteon-cockpit.service
+sudo install -D -m 0644 deploy/visteon-cockpit.service.d/90-pi-cluster.conf /etc/systemd/system/visteon-cockpit.service.d/90-pi-cluster.conf
+sudo install -D -m 0644 deploy/bluetooth.service.d/zz-visteon-day7a4.conf /etc/systemd/system/bluetooth.service.d/zz-visteon-day7a4.conf
+sudo systemctl daemon-reload
+sudo systemd-analyze verify /etc/systemd/system/visteon-cockpit.service
+sudo systemctl enable visteon-cockpit.service
+```
+
+If the transient `visteon-cockpit-day7a4-physical.service` is running, stop that user unit before starting the system service so only one process owns port 8001 and the Visteon GATT registration. If BlueZ still uses `-E`, apply the new command at the next planned reboot or during an approved Bluetooth restart. For the co-host configuration, verify startup on port 8001 in place of the port 8000 check in Section 9.
+
+```bash
+sudo systemctl start visteon-cockpit.service
+systemctl is-active bluetooth.service visteon-cockpit.service pi-cluster.service
+ss -ltn '( sport = :8000 or sport = :8001 )'
+cd /home/raspi/visteon-cockpit-display
+.venv/bin/python scripts/ble_acceptance_suite.py http://127.0.0.1:8001
+```
+
+On the 10 December Ethernet setup, use the verified IPv4 host key when connecting from Windows PowerShell.
+
+```powershell
+ssh -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 raspi@10.0.5.148 "hostname && whoami && uname -m"
+```
+
+Back up any existing unit files before installing. For this Pi, the 10 December installation added the three Visteon-owned unit files and left the earlier BlueZ `experimental.conf` in place. To roll back, disable and stop the Visteon unit, remove only those three additions, reload systemd, and restart Bluetooth at an approved time. Restore the saved backend files if rolling back the application code as well. Confirm `pi-cluster` remains active on port 8000.
 
 ---
 
@@ -126,17 +160,18 @@ Confirm `"ok": true`, `"ble.running": true`, and `"ble.advertising": true` (or c
 Because `CommandNotifyChar` uses `Flags = ["encrypt-notify"]` under `VISTEON_BLE_AUTH_POLICY=paired_or_allowlist`, BlueZ rejects unencrypted CCCD (`0x2902`) writes with `ATT Insufficient Encryption (0x0f)`, prompting Android to initiate LE Secure Connections (`SMP_Pair`).
 
 ### Initial Secure Pairing (One-Time per Phone)
-1. Ensure the Pi adapter is powered and pairable, with a BlueZ pairing agent registered during initial setup:
-   ```bash
-   sudo rfkill unblock bluetooth
-   sudo systemctl enable --now bluetooth
-   bluetoothctl power on
-   bluetoothctl pairable on
-   # Interactive pairing session (or NoInputNoOutput for headless JustWorks):
-   bluetoothctl --agent DisplayYesNo   # or --agent NoInputNoOutput for headless setup
+1. Open a temporary BlueZ agent over SSH from Windows PowerShell. Keep the session open until the pairing result is known.
+   ```powershell
+   ssh -t -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=10 raspi@10.0.5.148 "bluetoothctl --agent DisplayYesNo"
    ```
-2. Pair and bond the Android phone once (verify `Paired: yes` and `Bonded: yes` in `bluetoothctl devices Bonded` / `bluetoothctl info <MAC>`).
-3. Once bonded, you may set `bluetoothctl pairable off` if you want to block new unsolicited pairings while keeping existing bonded phones authorized.
+2. In the `bluetoothctl` prompt on the Pi, record the existing pairable setting and enable the temporary agent.
+   ```text
+   show
+   default-agent
+   pairable on
+   ```
+3. Initiate pairing with the intended Pi in the Visteon connection screen. Confirm only when the intended device and six-digit code match on the phone and the Pi prompt. Reject a mismatch, an unexpected peer, or a request without a matching code. If commissioning is done while testing SMP, keep the HCI capture running before initiating the attempt. The current APK budgets 35 seconds for the initial protected write while the peers establish the bond.
+4. Verify `Paired: yes` and `Bonded: yes` with `bluetoothctl info <MAC>`. Restore the prior pairable setting, then exit `bluetoothctl` to unregister the temporary agent. Open the Visteon app and verify the encrypted command path with `PING` and `GET_SYNC`.
 
 ### Subsequent Bonded Reconnections (Production Boot / Restart)
 - Once bonded, Android and BlueZ retain the LE LTK/IRK across backend restarts and Pi reboots; no pairing agent interaction is required for subsequent connections.
