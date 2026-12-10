@@ -138,3 +138,43 @@ All **10/10** consecutive backend stop/start cycles auto-reconnected from the pr
   - `E2`: 10x Bluetooth adapter off/on toggle cycles without bond removal.
   - `E3`: 30-minute sustained mixed telemetry + route + artwork + command traffic soak with `btmon`.
   - Final physical acceptance run on Raspberry Pi 4 (Debian 13 / BlueZ 5.82).
+
+
+---
+
+## 8. Supervised Manual Acceptance (M1–M10) & Day 7A.5.1 Reliability Hardening (2026-12-10)
+
+### 8.1 Supervised Manual Acceptance (M1–M10) Summary
+- **M1 (Controlled Bond Removal):** **PASS** — bond removed cleanly on both Pi and Realme.
+- **M2 (Manual Discovery):** **PASS** — `Visteon-Pi` discovered; however, remembered `AuthorizedDeviceStore` entry triggered automatic pairing/connection before user tapped Connect.
+- **M3 (Fresh Secure Pairing):** **Unassisted FAIL** (SMP `0x0c` Numeric comparison failed without an active BlueZ agent); **Assisted PASS** with temporary `DisplayYesNo` agent and matching numeric-code confirmation.
+- **M4 (Initial Command Readiness):** **Initial FAIL** (`notify_subscribed=false`, `NOTIFY_NOT_READY` on `PING`/`GET_SYNC` despite `0000`→`0100` CCCD writes); **PASS** after bonded reconnect.
+- **M5 (Simulated Navigation Transfer):** **PASS** — live route, maneuver, and distance telemetry verified with `PING`/`GET_SYNC`.
+- **M6 (Media Metadata & Artwork):** **PARTIAL** — track metadata and playback state verified; artwork `65e5aaabafb43fb2` was advertised in `media_state` without transfer frames before Spotify ad transition (`art=false`), and `/api/artwork/{id}` returned HTTP `401` without dashboard auth.
+- **M7 (Phone Bluetooth OFF/ON):** **Automatic FAIL**; **Manual bonded reconnect PASS**.
+- **M8 (App Close & Relaunch):** **PASS**.
+- **M9 (Physical Pi Reboot Recovery):** **PASS**.
+- **M10 (Mixed Navigation + Media):** **PASS**.
+- **Acceptance Runner Blocked Tests (`ble_acceptance_suite.py` exit code `2` when `FAIL=0, BLOCKED=4`):** `G0` (Android instrumentation runner), `E1` (backend restart endurance), `E2` (Bluetooth adapter-toggle endurance), and `E3` (sustained soak) were reported **BLOCKED** (not executed in that standalone run).
+
+### 8.2 Day 7A.5.1 Fixes Implemented
+1. **Command-Channel Readiness Verification (M4):**
+   - `backend/app/ble_gatt_server.py`: `BleSessionController` sends a single non-blocking `PING` (`_send_readiness_ping`) when `dev_info` arrives on an authorized, `notify_subscribed` session.
+   - `VisteonBleManager.kt` + `BleGattRecoveryPolicy.kt`: `verifyCommandChannelReady(gatt)` sends `dev_info_probe` (`allowDuringProbe = true` scoped strictly to `waitingForCommandChannelProbe`) and requires a live encrypted command notification before transitioning to `READY`, escalating `RESUBSCRIBE_CCCD` → `RECONNECT_CLEAN` → `FAIL_DISCONNECT`.
+2. **Phone Bluetooth OFF/ON Auto-Reconnect & Unbonded Guard (M7 / M2):**
+   - `VisteonBleManager.kt`: `onBluetoothAdapterStateChanged` preserves `pendingAdapterOnReconnectAddress` across `STATE_TURNING_OFF` / `STATE_OFF` and duplicate broadcasts (unless `manualDisconnectRequested == true`), resuming bonded reconnection on `STATE_ON`. `shouldAutoReconnect` requires `bondState == BOND_BONDED`.
+3. **Independent Instrumentation Update:**
+   - `IndependentBleGattInstrumentationTest.kt`: updated `G5` to perform disable (`0000`) → enable (`0100`) CCCD subscription.
+
+### 8.3 Day 7A.5.1 Verification & Deferred Items
+- **Automated Suites:** Backend `42 passed` in WSL2 `dbus-run-session` (`39 passed, 3 skipped` on Windows); Android `:app:testDebugUnitTest` `97 passed, 0 failed, 0 skipped`; `:app:assembleDebug` + `:app:assembleDebugAndroidTest` succeeded (installed `app-debug.apk` SHA-256 `9A4B3DCF774BE44B396788E30F2223F26243C93468E8A1CE5615DB19B1411BF2`).
+- **Physical Regression (Existing Bond):**
+  - **Connected Sanity:** `PING` `78.2 ms`, `GET_SYNC` `337.9 ms`, `notify_subscribed: true`, `negotiated_mtu: 517`.
+  - **R1 (Phone BT OFF/ON):** **Functional PASS** (`PING` `73.2 ms`, `GET_SYNC` `284.4 ms`, bond retained; reconnection latency measurement **pending assessment** — deferred to final integrated regression with larger/filtered logcat capture).
+  - **R2 (Intentional Disconnect + BT Toggle):** **PASS** (remained disconnected, bond retained).
+  - **Independent Instrumentation (`am instrument`):** **BLOCKED** (`G1: Target BLE peripheral not found`).
+  - **R3 (Bond Removal & Remembered-Device Auto-Pair Guard) & R4 (Fresh Secure Pairing + Immediate Command Readiness):** **DEFERRED** to Day 7A.5.2/7A.5.3.
+
+### 8.4 Day 7A.5.2 Investigation Findings (Prep Only)
+- **Persistent `DisplayYesNo` BlueZ `Agent1`:** Unassisted pairing failed with SMP `0x0c` without an active agent. Next phase will register a persistent `org.bluez.Agent1` (`DisplayYesNo`) on D-Bus, surface numeric-code confirmation/rejection/timeout on the dashboard UI, and preserve `paired_or_allowlist`.
+- **Artwork Reliability (M6):** `VisteonMediaManager` emits `art_id=null` followed ~42 ms later by `art_id` when artwork loads, while `VisteonCommCoordinator.mediaCoalesceJob` only calls `pushMediaToTransport` without triggering `startArtworkTransfer`, and ad transitions clear `art=false`. Next phase will address artwork coalescing/transfer triggering and authenticated `/api/artwork/{id}` verification.

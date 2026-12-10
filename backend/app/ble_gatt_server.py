@@ -337,6 +337,7 @@ class BleSessionController:
         self.gatt_registered: bool = False
         self.advertising_registered: bool = False
         self.notify_subscribed: bool = False
+        self._readiness_probe_sent: bool = False
 
         self.active_device_path: str | None = None
         self.active_device_address: str | None = None
@@ -469,6 +470,9 @@ class BleSessionController:
             max_mtu = payload.get("max_mtu")
             if isinstance(max_mtu, int) and max_mtu >= 23:
                 self.advertised_target_mtu = max_mtu
+            if self.session_authorized and self.notify_subscribed and not self._readiness_probe_sent:
+                self._readiness_probe_sent = True
+                asyncio.create_task(self._send_readiness_ping())
 
         patch: CockpitStatePatch | None = None
         if msg_type == "route_meta":
@@ -631,6 +635,13 @@ class BleSessionController:
             self._pending_cmds.pop(msg_id, None)
             return (False, "TIMED_OUT", f"BLE command {cmd} timed out", None)
 
+    async def _send_readiness_ping(self) -> None:
+        """Send a single non-blocking PING probe after dev_info when notifications are subscribed."""
+        try:
+            await self.send_command("PING")
+        except Exception:
+            pass
+
     async def handle_disconnect(self) -> None:
         self.active_device_path = None
         self.active_device_address = None
@@ -638,6 +649,7 @@ class BleSessionController:
         self.advertised_target_mtu = None
         self.session_authorized = False
         self.notify_subscribed = False
+        self._readiness_probe_sent = False
         self._telemetry_reassembler.reset()
         self._cmd_res_reassembler.reset()
         self._route_receiver.reset()
