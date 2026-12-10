@@ -316,7 +316,7 @@ def _map_nav_state(
 
 def _map_playback_state(raw_state: Any, permission_granted: bool, is_active: bool) -> PlaybackState:
     if not permission_granted or not is_active:
-        return "idle"
+        return "none"
     s = str(raw_state or "").strip().upper()
     if s in ("PLAYING", "PLAY"):
         return "playing"
@@ -326,7 +326,7 @@ def _map_playback_state(raw_state: Any, permission_granted: bool, is_active: boo
         return "stopped"
     if s in ("BUFFERING", "CONNECTING", "FAST_FORWARDING", "REWINDING"):
         return "buffering"
-    return "idle"
+    return "none"
 
 
 def _map_media_state(

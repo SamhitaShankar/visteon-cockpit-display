@@ -9,6 +9,7 @@ import json
 import os
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.ble_gatt_server import BleConfig, BleSessionController
@@ -138,6 +139,26 @@ def test_route_reassembly_integrity_superseded_and_clear() -> None:
     ) == (True, None)
     assert mgr.snapshot.route.available is False
     assert mgr.snapshot.route.geojson is None
+
+
+@pytest.mark.parametrize(
+    "permission_granted,is_active,raw_state",
+    [(False, True, "PLAYING"), (True, False, "STOPPED"), (True, True, "UNKNOWN")],
+)
+def test_ble_media_without_supported_playback_state(
+    permission_granted: bool, is_active: bool, raw_state: str
+) -> None:
+    manager = CockpitStateManager(source_mode="live")
+
+    async def on_patch(patch: CockpitStatePatch) -> None:
+        manager.apply_patch(patch)
+
+    session = BleSessionController(manager, BleConfig(auth_policy="open_lab"), on_patch=on_patch)
+    payload = {"perm": permission_granted, "act": is_active, "state": raw_state}
+
+    assert _send_ble_env(session, 1, "media_state", payload) == (True, None)
+    assert manager.snapshot.media.playback_state == "none"
+    assert manager.snapshot.media.permission_granted is permission_granted
 
 
 def test_media_mapping_and_artwork_reassembly() -> None:
