@@ -51,6 +51,55 @@ class _StubAuthorizer:
         return None
 
 
+def test_bluez_device_signals_clear_the_active_session() -> None:
+    from dbus_next import BusType, Message, Variant
+    from dbus_next.aio import MessageBus
+
+    async def _run() -> None:
+        disconnected = asyncio.Event()
+
+        async def on_patch(patch) -> None:
+            assert patch.connection.android_connected is False
+            assert patch.media.playback_state == "none"
+            disconnected.set()
+
+        transport = BluezBleTransport(
+            CockpitStateManager(source_mode="live"),
+            BleConfig(enabled=True, auth_policy="paired_or_allowlist"),
+            on_patch=on_patch,
+        )
+        listener = await MessageBus(bus_type=BusType.SESSION).connect()
+        bluez = await MessageBus(bus_type=BusType.SESSION).connect()
+        path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+        try:
+            await bluez.request_name("org.bluez")
+            await transport._watch_bluez_device_signals(listener)
+            for message in (
+                Message.new_signal(
+                    path, "org.freedesktop.DBus.Properties", "PropertiesChanged", "sa{sv}as",
+                    ["org.bluez.Device1", {"Connected": Variant("b", False)}, []],
+                ),
+                Message.new_signal(
+                    "/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved", "oas",
+                    [path, ["org.bluez.Device1"]],
+                ),
+            ):
+                disconnected.clear()
+                session = transport.session
+                assert session.validate_and_bind_device(path, paired_or_trusted=True) == (True, None)
+                session.set_notify_subscribed(True)
+                await bluez.send(message)
+                await asyncio.wait_for(disconnected.wait(), timeout=2)
+                assert session.active_device_path is None
+                assert session.session_authorized is False
+                assert session.notify_subscribed is False
+        finally:
+            bluez.disconnect()
+            listener.disconnect()
+
+    asyncio.run(_run())
+
+
 def test_dbus_exported_signatures_properties_and_object_manager_consistency() -> None:
     from dbus_next import BusType, Variant
     from dbus_next.aio import MessageBus

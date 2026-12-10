@@ -695,7 +695,7 @@ class BleSessionController:
                 "title": None,
                 "artist": None,
                 "album": None,
-                "playback_state": "idle",
+                "playback_state": "none",
                 "position_ms": None,
                 "duration_ms": None,
                 "playback_speed": None,
@@ -1292,8 +1292,33 @@ class BluezBleTransport:
             await self.stop()
             return False
 
-        # Watch BlueZ Device1 property changes & InterfacesRemoved for auth invalidation and disconnect
+        try:
+            await self._watch_bluez_device_signals(self._bus)
+        except Exception as exc:
+            logger.warning("Could not subscribe to BlueZ device changes: %s", exc)
+            await self.stop()
+            return False
+
+        if await self.register_application_and_advertisement(gatt_mgr, adv_mgr):
+            return True
+
+        await self.stop()
+        return False
+
+    async def _watch_bluez_device_signals(self, bus: Any) -> None:
+        from dbus_next import MessageType
+
+        daemon_name = "org.freedesktop.DBus"
+        daemon_path = "/org/freedesktop/DBus"
+        intro = await bus.introspect(daemon_name, daemon_path)
+        daemon = bus.get_proxy_object(daemon_name, daemon_path, intro).get_interface(daemon_name)
+        bluez_owner = await daemon.call_get_name_owner("org.bluez")
+        session = self.session
+        device_prefix = f"{self._adapter_path}/dev_"
+
         def _on_dbus_message(msg: Any) -> bool:
+            if msg.message_type != MessageType.SIGNAL or msg.sender != bluez_owner:
+                return False
             try:
                 member = getattr(msg, "member", None)
                 iface = getattr(msg, "interface", None)
@@ -1307,6 +1332,7 @@ class BluezBleTransport:
                     and len(body) >= 2
                     and body[0] == "org.bluez.Device1"
                     and isinstance(path, str)
+                    and path.startswith(device_prefix)
                 ):
                     self.authorizer.invalidate(path)
                     changed = body[1]
@@ -1334,7 +1360,7 @@ class BluezBleTransport:
                     and isinstance(body[0], str)
                 ):
                     removed_path = body[0]
-                    if "org.bluez.Device1" in (body[1] or ()):
+                    if removed_path.startswith(device_prefix) and "org.bluez.Device1" in (body[1] or ()):
                         self.authorizer.invalidate(removed_path)
                         if removed_path == session.active_device_path and session.session_authorized:
                             asyncio.create_task(session.handle_disconnect())
@@ -1342,13 +1368,14 @@ class BluezBleTransport:
                 pass
             return False
 
-        self._bus.add_message_handler(_on_dbus_message)
-
-        if await self.register_application_and_advertisement(gatt_mgr, adv_mgr):
-            return True
-
-        await self.stop()
-        return False
+        bus.add_message_handler(_on_dbus_message)
+        # Adding a local handler does not subscribe this connection to broadcast signals.
+        for criteria in (
+            "interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',"
+            f"path_namespace='{self._adapter_path}',arg0='org.bluez.Device1'",
+            "interface='org.freedesktop.DBus.ObjectManager',member='InterfacesRemoved'",
+        ):
+            await daemon.call_add_match(f"type='signal',sender='{bluez_owner}',{criteria}")
 
     async def stop(self) -> None:
         if self._bus is not None:

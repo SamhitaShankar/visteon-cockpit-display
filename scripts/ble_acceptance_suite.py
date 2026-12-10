@@ -36,12 +36,18 @@ class CheckResult:
     duration_ms: int | None = None
 
 
-def _http_json(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict | None, str | None]:
+def _http_json(
+    url: str,
+    method: str = "GET",
+    body: dict | None = None,
+    *,
+    timeout_s: float = 5.0,
+) -> tuple[int, dict | None, str | None]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if body is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8")), None
     except urllib.error.HTTPError as exc:
         return exc.code, None, str(exc)
@@ -173,7 +179,13 @@ def main() -> int:
             )
         )
         for cid, cmd in (("A5", "PING"), ("A6", "GET_SYNC")):
-            c_code, c_body, c_err = _http_json(f"{base_url}/api/diag/ble-command", method="POST", body={"cmd": cmd})
+            # Give the backend time to return its own 5-second GATT command timeout.
+            c_code, c_body, c_err = _http_json(
+                f"{base_url}/api/diag/ble-command",
+                method="POST",
+                body={"cmd": cmd},
+                timeout_s=10.0,
+            )
             if c_code == 200 and isinstance(c_body, dict) and c_body.get("ok"):
                 rtt = (c_body.get("data") or {}).get("rtt_ms")
                 results.append(CheckResult(cid, "backend", f"Backend BLE {cmd}", "PASS", f"rtt_ms={rtt}"))
